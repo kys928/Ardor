@@ -1,0 +1,91 @@
+name: Ardor completed-run live pod cleanup audit
+on:
+  push:
+    branches:
+      - research/v14a15-signal-integrity-repair-20261210
+    paths:
+      - 'Erratum/triggers/v14a15-live-cleanup-audit.txt'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: v14a15-exact-exposure-single-launch
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      RUNPOD_API_KEY: ${{ secrets.RUNPOD_API_KEY }}
+      RUNPOD_S3_ACCESS_KEY_ID: ${{ secrets.RUNPOD_S3_ACCESS_KEY_ID }}
+      RUNPOD_S3_SECRET_ACCESS_KEY: ${{ secrets.RUNPOD_S3_SECRET_ACCESS_KEY }}
+      RUNPOD_NETWORK_VOLUME_ID: ${{ vars.RUNPOD_NETWORK_VOLUME_ID }}
+      RUNPOD_DATACENTER_ID: ${{ vars.RUNPOD_DATACENTER_ID }}
+      RUNPOD_S3_ENDPOINT: ${{ vars.RUNPOD_S3_ENDPOINT }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python -m pip install --disable-pip-version-check boto3
+      - name: Audit live account and terminate only provenance-verified completed v14a15 pods
+        run: |
+          PYTHONPATH=scripts python - <<'PY'
+          import json,base64
+          import runpod_control as c
+          from urllib.parse import urlencode
+          run='run-1796929989-a1fdfc10'
+          job='ardor-v14a15-exact-exposure-u40-20261210'
+          known='39w5tu35chfp2j'
+          expected_image='ghcr.io/kys928/ardor-runpod:sha-3b3a4ad29384f2b90112d2f7ded427af2562cefa'
+          def inventory():
+              rows=[];cursor=None;seen=set()
+              while True:
+                  p=c.runpod_request('GET','/pods?limit=100'+('&'+urlencode({'cursor':cursor}) if cursor else ''))
+                  if not isinstance(p,dict) or not isinstance(p.get('pods'),list): raise RuntimeError('Invalid pod inventory')
+                  rows.extend(p['pods'])
+                  pag=p.get('pagination') or {}
+                  if not pag.get('hasNextPage'): return rows
+                  cursor=pag.get('nextCursor')
+                  if not cursor or cursor in seen: raise RuntimeError('Invalid pagination')
+                  seen.add(cursor)
+          def safe_snapshot(p):
+              return {k:p.get(k) for k in ('id','name','status','cost','image','dataCenterId')}
+          rows=inventory()
+          print('LIVE_PODS_BEFORE',json.dumps([safe_snapshot(p) for p in rows]),flush=True)
+          status=c.read_json_object(c.status_key(job,run))
+          archive=c.read_json_object(c.history_key(run))
+          if not status or status.get('state')!='completed' or status.get('control_run_id')!=run or status.get('job_id')!=job:
+              raise RuntimeError('Completed worker provenance not verified')
+          if not archive or archive.get('pod_id')!=known or archive.get('control_run_id')!=run or archive.get('job_id')!=job:
+              raise RuntimeError('Completed controller provenance not verified')
+          ids={known}
+          for p in rows:
+              if p.get('id')==known: continue
+              if p.get('name')!='ardor-'+job or p.get('image')!=expected_image: continue
+              # Never delete another run solely on name. Read full details to verify exact worker job.
+              d=c.runpod_request('GET','/pods/'+c.safe_id(p.get('id'),'pod_id'),allow_not_found=True)
+              if not d: continue
+              try:
+                  env=d.get('env') or {}
+                  j=json.loads(base64.b64decode(env.get('ARDOR_JOB_B64',''),validate=True))
+              except (ValueError,TypeError):
+                  continue
+              if j.get('id')==job and j.get('_control_run_id')==run and j.get('task',{}).get('runner')=='v14a15_exact_exposure_controlled':
+                  ids.add(p['id'])
+          for pid in sorted(ids):
+              p=c.runpod_request('GET','/pods/'+pid,allow_not_found=True)
+              if p is None:
+                  print('COMPLETED_POD_ABSENT',pid,flush=True)
+              elif p.get('status')=='TERMINATED':
+                  print('COMPLETED_POD_TERMINATED',pid,flush=True)
+              else:
+                  print('TERMINATING_COMPLETED_POD',json.dumps(safe_snapshot(p)),flush=True)
+                  print('CLEANUP',pid,c.delete_pod(pid),flush=True)
+          after=inventory()
+          print('LIVE_PODS_AFTER',json.dumps([safe_snapshot(p) for p in after]),flush=True)
+          remaining=[p for p in after if p.get('id') in ids and p.get('status')!='TERMINATED']
+          if remaining: raise RuntimeError('Completed pod still present in account inventory')
+          print('COMPLETED_RUN_CLEANUP_VERIFIED',json.dumps(sorted(ids)),flush=True)
+          print('UNRELATED_PODS_UNTOUCHED',json.dumps([safe_snapshot(p) for p in after if p.get('id') not in ids and p.get('status')!='TERMINATED']),flush=True)
+          PY
