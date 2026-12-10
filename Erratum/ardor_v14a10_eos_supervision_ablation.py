@@ -129,6 +129,7 @@ def eos_continuation_ce(
 def snapshot(
     *, arm_name: str, update: int, model, tok, train_rows, holdout,
     device, history, eval_args, special, args, arm_dir,
+    trace_generation: bool = False,
 ) -> dict[str, Any]:
     standard = prev.make_snapshot(
         arm_name=arm_name,
@@ -143,6 +144,7 @@ def snapshot(
         special=special,
         args=args,
         arm_dir=arm_dir,
+        trace_generation=trace_generation,
     )
     distinct = audit.evaluate_separately(
         model=model, tok=tok, target_holdout=holdout, device=device,
@@ -191,7 +193,10 @@ def run_one_arm(
     lr_args.max_updates = prev.V14A6_LR_HORIZON
     device = torch.device(args.device)
     prev.write_json(arm_dir / "run_config.json", {
-        "arm": arm_name, "only_variable": "append_one_supervised_eos_label",
+        "arm": arm_name, "only_variable": (
+            "sample_schedule" if sampler_factory is not None
+            else "append_one_supervised_eos_label"
+        ),
         "explicit_eos": arm_name == "explicit_eos",
         "parent": base.canonical_parent_reference(),
         "strict_load": strict_load, "checkpoint_meta": checkpoint_meta,
@@ -252,6 +257,7 @@ def run_one_arm(
                 model=model, tok=tok, train_rows=target_rows,
                 holdout=target_holdout, device=device, history=history,
                 eval_args=eval_args, special=special, args=args, arm_dir=arm_dir,
+                trace_generation=trace_signal,
             )
             snapshots[update] = s
             prev.append_jsonl(arm_dir / "trajectory.jsonl", s)
