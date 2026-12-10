@@ -15,8 +15,17 @@ JOB_ID = "native-sft-pilot-20261210"
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--check-only", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check-only", action="store_true")
+    mode.add_argument("--retrieve", metavar="CONTROL_RUN_ID")
     args = parser.parse_args()
+    if args.retrieve:
+        run_id = control.safe_id(args.retrieve, "control_run_id")
+        archived = control.read_json_object(control.history_key(run_id))
+        if not archived or archived.get("job_id") != JOB_ID or archived.get("control_run_id") != run_id:
+            raise RuntimeError("The archived run does not belong to this pilot")
+        retrieve(run_id)
+        return
     cap = min(control.optional_float("RUNPOD_MAX_HOURLY_USD") or 1.20, 1.20)
     allowed = {gpu.strip() for gpu in control.required_env("RUNPOD_ALLOWED_GPU_TYPES").split(",")}
     catalog = control.runpod_request("GET", "/catalog/gpus?include=AVAILABILITY&product=POD&count=1&cloud=SECURE")
@@ -44,18 +53,29 @@ def main():
     status = control.launch_compute(job)
     if not status or status.get("state") != "completed" or status.get("job_id") != JOB_ID:
         raise RuntimeError("No verified completed record for this pilot")
-    run_id = control.safe_id(status["control_run_id"], "control_run_id")
+    retrieve(control.safe_id(status["control_run_id"], "control_run_id"))
+
+
+def retrieve(run_id):
     root = f"Ardor/training/runs/native_sft_pilot_{run_id}"
     output = Path("pilot-evidence")
     output.mkdir()
+    client = control.s3_client()
+    bucket = control.bucket()
     for name in ("data_manifest.json", "baseline.json", "candidate.json", "decision.json", "metrics.jsonl", "run_state.json"):
-        obj = control.s3_client().get_object(Bucket=control.bucket(), Key=f"{root}/{name}")
+        obj = client.get_object(Bucket=bucket, Key=f"{root}/{name}")
         if obj["ContentLength"] > 1024**2:
             raise RuntimeError(f"Unexpected evidence size for {name}")
         with obj["Body"] as body:
             (output / name).write_bytes(body.read())
     decision = json.loads((output / "decision.json").read_bytes())
-    candidate = control.s3_client().head_object(Bucket=control.bucket(), Key=f"{root}/checkpoints/ckpt_full_final.pt")
+    run_state = json.loads((output / "run_state.json").read_bytes())
+    stages = [json.loads(line) for line in (output / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
+    if (stages[-1]["event"], stages[-1]["stage"], stages[-1]["step"]) != ("done", "sft", decision["updates"]):
+        raise RuntimeError("The trainer did not record the candidate's completed optimization step")
+    if run_state["global_step"] != decision["updates"] or run_state["ckpt_last"] != decision["candidate_path"]:
+        raise RuntimeError("The candidate and trainer state identify different checkpoints")
+    candidate = client.head_object(Bucket=bucket, Key=f"{root}/checkpoints/ckpt_full_final.pt")
     if candidate["ContentLength"] != decision["candidate_bytes"]:
         raise RuntimeError("Candidate retained size differs from the verified manifest")
     print("PILOT_DECISION", json.dumps(decision, sort_keys=True), flush=True)

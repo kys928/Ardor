@@ -1,0 +1,1 @@
+Recover the completed run and candidate manifest after a container restart overwrote the controller status.

@@ -46,7 +46,7 @@ def _is_runpod_worker_process() -> bool:
         return False
     if not sys.argv:
         return False
-    return Path(sys.argv[0]).name == "runpod_worker.py"
+    return Path(sys.argv[0]).name in {"runpod_worker.py", "runpod_native_sft_pilot.py"}
 
 
 def _hold_terminal_worker_for_controller_cleanup() -> None:

@@ -21,6 +21,12 @@ def run():
     control_dir = shared.CONTROL_ROOT / job["id"] / run_id
     output = shared.PERSISTENT_ROOT / "training" / "runs" / f"native_sft_pilot_{run_id}"
     status_path = control_dir / "status.json"
+    if status_path.is_file():
+        previous = json.loads(status_path.read_text(encoding="utf-8"))
+        if previous.get("state") in {"completed", "failed"}:
+            print(f"Preserving terminal status for {run_id}", flush=True)
+            return int(previous["state"] == "failed")
+        raise RuntimeError(f"This run already owns its output directory: {run_id}")
     status = {"control_run_id": run_id, "job_id": job["id"], "state": "running",
               "started_at": shared.utc_now(), "gpu": shared.gpu_snapshot()}
     shared.atomic_json(status_path, status)
