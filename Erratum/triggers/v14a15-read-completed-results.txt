@@ -1,0 +1,1 @@
+Read-only retrieval of completed run-1796929989-a1fdfc10; both arms, all snapshots, generated outputs and candidate manifest. No GPU, no checkpoint mutation.

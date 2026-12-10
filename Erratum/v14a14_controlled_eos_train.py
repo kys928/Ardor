@@ -113,7 +113,10 @@ def verify_single_user_review(causal_rows: list[dict], manifest: dict) -> dict:
 
 def candidate_checkpoint_hook(*, model, optimizer, arm_name: str,
                               arm_dir: Path, result: dict, args,
-                              pinned: dict, review: dict) -> dict:
+                              pinned: dict, review: dict,
+                              designation: str = "v14a14",
+                              source_arm: str = "causal_80",
+                              extra_provenance: dict | None = None) -> dict:
     """Retain a reproducible candidate, never overwrite the canonical parent.
 
     Uses exact model/optimizer/meta wrapper verified in canonical_eval_v14a2;
@@ -127,7 +130,9 @@ def candidate_checkpoint_hook(*, model, optimizer, arm_name: str,
     if result["steps"] != 40 or result["checkpoints_saved"]:
         raise RuntimeError("Cannot capture incomplete or previously saved training")
     root = arm_dir.parent
-    path = root / "candidate" / "v14a14_causal_u0040_candidate.pt"
+    if designation not in ("v14a14", "v14a15"):
+        raise ValueError("Unrecognized checkpoint designation")
+    path = root / "candidate" / f"{designation}_causal_u0040_candidate.pt"
     if path.exists():
         raise RuntimeError(f"Refusing overwrite of existing candidate: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -138,7 +143,7 @@ def candidate_checkpoint_hook(*, model, optimizer, arm_name: str,
         "model": model.state_dict(),
         "optimizer": optimizer.state_dict(),
         "meta": {
-            "stage": "v14a14_supervision_quality_candidate_NOT_PROMOTED",
+            "stage": f"{designation}_supervision_quality_candidate_NOT_PROMOTED",
             "step": 40,
             "trainer": "Erratum/v14a14_controlled_eos_train.py",
             "model_config": dict(base.MODEL_CONFIG),
@@ -156,10 +161,16 @@ def candidate_checkpoint_hook(*, model, optimizer, arm_name: str,
             "training_provenance": {
                 "dataset_pins": pinned, "review": review,
                 "seed": args.seed, "steps": 40,
-                "source_arm": "causal_80",
+                "source_arm": source_arm,
+                **({"repair_contract": extra_provenance} if extra_provenance is not None else {}),
             },
-            "promotion": {"status": "CANDIDATE_ONLY",
-                          "requires_frozen_28_case_evaluation": True},
+            "promotion": {
+                "status": "CANDIDATE_ONLY",
+                "requires_frozen_28_case_evaluation": True,
+                **({"historical_panel_is_regression_only": True,
+                    "requires_fresh_independent_evaluation": True}
+                   if designation == "v14a15" else {}),
+            },
         },
     }
     try:
@@ -182,10 +193,37 @@ def candidate_checkpoint_hook(*, model, optimizer, arm_name: str,
 
 def run(args) -> None:
     original, corrected, holdout, pins = preflight()
+    repair = getattr(args, "exact_exposure_repair", False)
+    designation = "v14a15" if repair else "v14a14"
+    repair_contract = None
+    if repair:
+        from Erratum.v14a15_exact_exposure import build_schedule, schedule_digest
+        schedule = build_schedule(corrected, 928 + 801)
+        repair_contract = {
+            "intervention": "exact_per_case_coverage",
+            "legacy_schedule_sha256": "0e516d6b9adc132b7b0310cb9a756e80f78d51bbc624224a6ba34daa016a019b",
+            "exact_schedule_sha256": schedule_digest(schedule),
+            "historical_evaluator_sha256": "824a086b99082abc66d4f1b8618235817c6d1e18e1a38cedb7b6cb40cf0dec87",
+            "same_reviewed_causal_targets_in_both_arms": True,
+            "exact_passes": 2, "legacy_holdout_is_regression_only": True,
+            "probe_updates": [0,5,10,20,40],
+            "primary_generation_budget": 72, "secondary_generation_budget": 128,
+            "secondary_generation_is_diagnostic_only": True,
+            "independent_fresh_panel_required_for_promotion": True,
+        }
+    success_gate = ({
+        "historical_panel": "previously evaluated; regression evidence only",
+        "target": "improve free generation with exact case exposure",
+        "prior_thresholds": {k:v for k,v in PROMOTION_CRITERIA.items()
+                             if k not in ("primary_human_review", "safety")},
+        "promotion": "retain candidate; require fresh independent factual evaluation",
+        "safety": "never overwrite canonical parent or prior candidate",
+    } if repair else PROMOTION_CRITERIA)
     if args.preflight_only:
-        print(json.dumps({"contract": "v14a14", "status": "PINNED_NOT_TRAINED",
+        print(json.dumps({"contract": designation, "status": "PINNED_NOT_TRAINED",
                           "train_rows": 80, "holdout_rows": 28,
-                          "pins": pins, "success_gate": PROMOTION_CRITERIA}, sort_keys=True))
+                          "pins": pins, "success_gate": success_gate,
+                          **({"repair_contract": repair_contract} if repair else {})}, sort_keys=True))
         return
     # User-authorized one-review diagnostic exception. Never impersonate the
     # second reviewer; all other canonical/data/evaluation gates stay intact.
@@ -233,6 +271,35 @@ def run(args) -> None:
     if base.EXPECTED_SPECIAL_IDS.get("<eos>") != 3:
         raise RuntimeError("EOS ID is not canonical 3")
     history = base._load_historical_eval_module()
+    if repair:
+        historical_sha = base.sha256_file(Path(history.__file__))
+        if historical_sha != repair_contract["historical_evaluator_sha256"]:
+            raise RuntimeError("Mounted evaluator changed since exact forensic audit")
+        for row in corrected + holdout:
+            p = row["prompt"]
+            y = row["chosen"]
+            prefix = base.encode(tok, p)
+            target = base.encode(tok, y)
+            if prefix != history.enc(tok, p):
+                raise RuntimeError(f"Training/generation prefix mismatch: {row['id']}")
+            if base.encode(tok, p + " " + y) != prefix + target:
+                raise RuntimeError(f"Spaced prompt/answer boundary changed: {row['id']}")
+            if len(prefix) + len(target) + 1 > args.max_len:
+                raise RuntimeError(f"Repair target would truncate: {row['id']}")
+            if set(target) & set(base.EXPECTED_SPECIAL_IDS.values()):
+                raise RuntimeError(f"Unexpected special token inside target: {row['id']}")
+        from Erratum import ardor_v14a6_learning_dynamics_probe as pulse
+        from Erratum.v14a15_exact_exposure import ExactExposureSampler, schedule_digest
+        legacy = pulse.TargetPulseSampler(corrected, seed=args.seed + 801)
+        legacy_ids = [r["id"] for _ in range(40) for r in legacy.next_batch(4)]
+        if schedule_digest(legacy_ids) != repair_contract["legacy_schedule_sha256"]:
+            raise RuntimeError("Legacy sampler no longer reproduces actual v14a14 exposure")
+        exact = ExactExposureSampler(corrected, seed=args.seed + 801)
+        exact_ids = [r["id"] for _ in range(40) for r in exact.next_batch(4)]
+        if schedule_digest(exact_ids) != repair_contract["exact_schedule_sha256"]:
+            raise RuntimeError("Exact schedule diverged from preflight")
+        if legacy_ids == exact_ids:
+            raise RuntimeError("Repair arms must differ in case exposure")
     eval_args = base.configure_history_args(history, args)
     special = history.special_ids(tok, eval_args)
     if base.EXPECTED_SPECIAL_IDS["<eos>"] not in special["eos_ids"]:
@@ -240,8 +307,11 @@ def run(args) -> None:
 
     # Quantify the unavoidable different CE-token exposure caused by answer
     # length. Matched prompt rows do NOT guarantee matched target token counts.
+    arms = (("legacy_causal_80", corrected), ("exact_causal_80", corrected)) if repair else (
+        ("original_80", original), ("causal_80", corrected)
+    )
     token_exposure = {}
-    for label, rows in (("original_80", original), ("causal_80", corrected)):
+    for label, rows in arms:
         lengths = [len(base.encode(tok, r["chosen"])) for r in rows]
         if not all(0 < n + 1 < args.max_len for n in lengths):
             raise RuntimeError("EOS answer exceeds or empties max token context")
@@ -261,41 +331,74 @@ def run(args) -> None:
             "by_family": by_family,
         }
     root = Path(args.output_dir)
-    root.mkdir(parents=True, exist_ok=True)
-    prev.write_json(root / "v14a14_frozen_experiment.json", {
+    if repair:
+        import shutil
+        from Erratum.canonical_contract_v14a2 import CANONICAL_CHECKPOINT_SIZE
+        root.parent.mkdir(parents=True, exist_ok=True)
+        if shutil.disk_usage(root.parent).free < CANONICAL_CHECKPOINT_SIZE + 1024**3:
+            raise RuntimeError("Insufficient mounted storage for one retained candidate")
+    root.mkdir(parents=True, exist_ok=not repair)
+    prev.write_json(root / f"{designation}_frozen_experiment.json", {
         "pins": pins, "review": review,
-        "retention": PROMOTION_CRITERIA, "arms": ["original_80", "causal_80"],
+        "retention": success_gate, "arms": [label for label, _ in arms],
+        **({"repair_contract": repair_contract} if repair else {}),
         "same_train_prompts": True, "same_seed": args.seed,
         "target_token_exposure_per_single_dataset_pass": token_exposure,
         "eos_one_token_per_answer": True, "steps_each": eos.TOTAL_UPDATES,
-        "control_original_v14a4_answers_60_and_cue_matched_legacy_answers_20": True,
+        "control_original_v14a4_answers_60_and_cue_matched_legacy_answers_20": not repair,
         "heldout_seen_during_training": False, "checkpoint_saved": False,
-        "promotion_policy": "eligible_if_frozen_evaluation_gates_pass",
+        "promotion_policy": (
+            "research_candidate_eligible_after_fresh_independent_evaluation"
+            if repair else "eligible_if_frozen_evaluation_gates_pass"
+        ),
         "automatic_promotion": False,
     })
     results = {}
-    for label, rows in (("original_80", original), ("causal_80", corrected)):
+    candidate_label = "exact_causal_80" if repair else "causal_80"
+    for label, rows in arms:
+        runner_kwargs = {}
+        if repair:
+            runner_kwargs = {
+                "sampler_factory": (
+                    ExactExposureSampler if label == "exact_causal_80"
+                    else pulse.TargetPulseSampler
+                ),
+                "probe_updates": tuple(repair_contract["probe_updates"]),
+                "trace_signal": True,
+            }
         results[label] = eos.run_one_arm(
             arm_name="explicit_eos", target_rows=rows, target_holdout=holdout,
             tok=tok, history=history, eval_args=eval_args, special=special,
             args=args, output_dir=root / label,
             candidate_checkpoint_hook=(
-                (lambda **kw: candidate_checkpoint_hook(**kw, pinned=pins, review=review))
-                if label == "causal_80" else None
+                (lambda **kw: candidate_checkpoint_hook(
+                    **kw, pinned=pins, review=review, designation=designation,
+                    source_arm=candidate_label, extra_provenance=repair_contract,
+                )) if label == candidate_label else None
             ),
+            **runner_kwargs,
         )
-    if results["original_80"]["batch_sequence_ids"] != results["causal_80"]["batch_sequence_ids"]:
+    if repair:
+        if results["legacy_causal_80"]["batch_sequence_ids"] != legacy_ids:
+            raise RuntimeError("Executed legacy sequence diverged")
+        if results["exact_causal_80"]["batch_sequence_ids"] != exact_ids:
+            raise RuntimeError("Executed exact sequence diverged")
+        if results["legacy_causal_80"]["baseline_generalization"] != results["exact_causal_80"]["baseline_generalization"]:
+            raise RuntimeError("Arms did not reproduce identical baseline evaluation")
+    elif results["original_80"]["batch_sequence_ids"] != results["causal_80"]["batch_sequence_ids"]:
         raise RuntimeError("Batch IDs differ across arms")
-    prev.write_json(root / "v14a14_posttraining_diagnostic.json", {
+    prev.write_json(root / f"{designation}_posttraining_diagnostic.json", {
         "arms": {
             k: {key: val for key, val in v.items() if key != "batch_sequence_ids"}
             for k, v in results.items()
         },
-        "matched_batch_order": True,
-        "factual_adequacy": "PENDING_BLIND_HUMAN_ADJUDICATION",
+        "matched_batch_order": not repair,
+        **({"repair_contract": repair_contract, "verified_executed_schedules": True,
+            "evaluation_status": "historical_panel_regression_only"} if repair else {}),
+        "factual_adequacy": "PENDING_INDEPENDENT_ADJUDICATION" if repair else "PENDING_BLIND_HUMAN_ADJUDICATION",
         "promotion_attempted": False,
-        "candidate_retained": bool(results["causal_80"].get("candidate_checkpoint")),
-        "promotion_policy": "frozen_evaluation_gate_required",
+        "candidate_retained": bool(results[candidate_label].get("candidate_checkpoint")),
+        "promotion_policy": "fresh_independent_evaluation_required" if repair else "frozen_evaluation_gate_required",
     })
     print("[done] matched EOS diagnostic; candidate retained; promotion requires evidence gate", flush=True)
 
@@ -309,12 +412,15 @@ def build_argparser() -> argparse.ArgumentParser:
     if opts.preflight_only:
         parser = argparse.ArgumentParser()
         parser.add_argument("--preflight-only", action="store_true")
+        parser.add_argument("--exact-exposure-repair", action="store_true")
         parser.set_defaults(device="cpu", review_attestation=None, output_dir="",
                             verify_parent_sha256=False)
         return parser
     from Erratum import ardor_v14a10_eos_supervision_ablation as eos
     parser = eos.build_argparser()
     parser.add_argument("--review-attestation", type=str, default=None)
+    parser.add_argument("--exact-exposure-repair", action="store_true",
+                        help="v14a15: same reviewed causal targets, legacy versus exact two-pass exposure")
     parser.add_argument("--one-review-diagnostic", action="store_true",
                         help="User-authorized diagnostic exception; single reviewed ledger; never fake a second reviewer")
     parser.set_defaults(output_dir="/workspace/Ardor/training/runs/v14a14_strong_supervision_eos_u40",

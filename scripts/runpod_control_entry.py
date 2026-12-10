@@ -14,6 +14,7 @@ runpod_control.FIXED_PURPOSE_RUNNERS.add("v14a9_holdout_generalization")
 runpod_control.FIXED_PURPOSE_RUNNERS.add("v14a10_eos_supervision_ablation")
 runpod_control.FIXED_PURPOSE_RUNNERS.add("v14a12_supervision_quality_eos")
 runpod_control.FIXED_PURPOSE_RUNNERS.add("v14a14_stronger_supervision_controlled")
+runpod_control.FIXED_PURPOSE_RUNNERS.add("v14a15_exact_exposure_controlled")
 
 _ORIGINAL_VALIDATE_COMPUTE = runpod_control.validate_compute
 
@@ -63,7 +64,7 @@ def _validate_compute_with_experimental_worker(job):
         payload["dockerStartCmd"] = _cuda128_start_command(
             "scripts/runpod_v14a12_worker.py"
         )
-    elif runner == "v14a14_stronger_supervision_controlled":
+    elif runner in ("v14a14_stronger_supervision_controlled", "v14a15_exact_exposure_controlled"):
         payload["dockerStartCmd"] = _cuda128_start_command(
             "scripts/runpod_v14a14_worker.py"
         )

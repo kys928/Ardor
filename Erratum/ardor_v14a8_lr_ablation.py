@@ -81,6 +81,7 @@ def make_snapshot(
     special,
     args,
     arm_dir: Path,
+    trace_generation: bool = False,
 ) -> dict[str, Any]:
     exact = v14a6.score_exact_targets(
         model,
@@ -98,6 +99,7 @@ def make_snapshot(
         eval_args,
         special,
         name=f"v14a8_{arm_name}_gradient_clipping_u{update}",
+        trace_generation=trace_generation,
     )
     write_json(
         arm_dir / f"gradient_clipping_outputs_u{update:04d}.json",

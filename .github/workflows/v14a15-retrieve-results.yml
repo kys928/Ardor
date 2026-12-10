@@ -1,0 +1,81 @@
+name: v14a15 read-only scientific evidence
+on:
+  push:
+    branches:
+      - research/v14a15-signal-integrity-repair-20261210
+    paths:
+      - 'Erratum/triggers/v14a15-read-completed-results.txt'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  retrieve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RUNPOD_S3_ACCESS_KEY_ID: ${{ secrets.RUNPOD_S3_ACCESS_KEY_ID }}
+      RUNPOD_S3_SECRET_ACCESS_KEY: ${{ secrets.RUNPOD_S3_SECRET_ACCESS_KEY }}
+      RUNPOD_NETWORK_VOLUME_ID: ${{ vars.RUNPOD_NETWORK_VOLUME_ID }}
+      RUNPOD_DATACENTER_ID: ${{ vars.RUNPOD_DATACENTER_ID }}
+      RUNPOD_S3_ENDPOINT: ${{ vars.RUNPOD_S3_ENDPOINT }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python -m pip install --disable-pip-version-check boto3
+      - name: Retrieve exact completed run and print measured metrics
+        run: |
+          PYTHONPATH=scripts python - <<'PY'
+          from pathlib import Path
+          import json, hashlib, collections
+          import runpod_control as c
+          root='Ardor/training/runs/v14a15_exact_exposure_run-1796929989-a1fdfc10/'
+          out=Path('retrieved')
+          out.mkdir()
+          client=c.s3_client()
+          idx={}
+          for page in client.get_paginator('list_objects_v2').paginate(Bucket=c.bucket(),Prefix=root):
+              for item in page.get('Contents',[]):
+                  idx[item['Key'][len(root):]]=item['Size']
+          required=['v14a15_posttraining_diagnostic.json','v14a15_frozen_experiment.json','exact_causal_80/candidate/v14a15_causal_u0040_candidate.manifest.json']
+          for arm in ('legacy_causal_80','exact_causal_80'):
+              p=arm+'/explicit_eos/'
+              required.extend(p+x for x in ('arm_result.json','train_steps.jsonl','extended_greedy_128_u0040.json'))
+              for u in (0,5,10,20,40):
+                  required.extend(p+f'{x}_u{u:04d}.json' for x in ('generalization_diagnostic','gradient_clipping_outputs'))
+              required.extend(p+f'own_target_eos_u{u:04d}.json' for u in (0,20,40))
+          missing=set(required)-set(idx)
+          if missing: raise RuntimeError('Missing expected evidence: '+repr(sorted(missing)))
+          manifest=[]
+          for rel in required:
+              if idx[rel]>16000000: raise RuntimeError('Unexpected oversized JSON: '+rel)
+              raw=client.get_object(Bucket=c.bucket(),Key=root+rel)['Body'].read()
+              if len(raw)!=idx[rel]: raise RuntimeError('Truncated '+rel)
+              path=out/rel;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(raw)
+              manifest.append({'path':rel,'size':len(raw),'sha256':hashlib.sha256(raw).hexdigest()})
+          status=c.read_json_object('ardor-control/runs/ardor-v14a15-exact-exposure-u40-20261210/run-1796929989-a1fdfc10/status.json')
+          if status['state']!='completed': raise RuntimeError('Worker not completed')
+          (out/'worker_status.json').write_text(json.dumps(status,indent=2))
+          post=json.loads((out/required[0]).read_text())
+          if not post['verified_executed_schedules'] or not post['candidate_retained'] or post['promotion_attempted']:
+              raise RuntimeError('Unexpected run provenance')
+          checkpoint='exact_causal_80/candidate/v14a15_causal_u0040_candidate.pt'
+          print('CHECKPOINT_SIZE',idx.get(checkpoint))
+          print('CANDIDATE_MANIFEST', (out/required[2]).read_text())
+          (out/'retrieval_manifest.json').write_text(json.dumps({'source':root,'files':manifest,'checkpoint_bytes':idx.get(checkpoint)},indent=2))
+          for arm in ('legacy_causal_80','exact_causal_80'):
+              p=out/arm/'explicit_eos'
+              for u in (0,5,10,20,40):
+                  d=json.loads((p/f'generalization_diagnostic_u{u:04d}.json').read_text())
+                  g=d['first_sentence_and_generation_repetition']
+                  outputs=json.loads((p/f'gradient_clipping_outputs_u{u:04d}.json').read_text())
+                  print('MEASURE',json.dumps({'arm':arm,'u':u,'nll':d['holdout_reference_teacher_forcing']['reference_continuation_nll'],'top1':d['holdout_reference_teacher_forcing']['reference_continuation_top1'],'eos':d['eos_eot_probability_at_reference_answer_boundary']['mean_p_either_termination_after_reference'],'repetition':g['high_repetition_count'],'mean_repetition':g['mean_trigram_repetition_rate'],'rubric':g['full_answer_original_rubric_success_count'],'stops':dict(collections.Counter(r['generation_trace']['stop_reason'] for r in outputs))}))
+              steps=[json.loads(line) for line in (p/'train_steps.jsonl').read_text().splitlines()]
+              print('TRAIN',json.dumps({'arm':arm,'steps':len(steps),'tokens':sum(s['tokens'] for s in steps),'exposures':dict(collections.Counter(collections.Counter(i for s in steps for i in s['batch_ids']).values()))}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v14a15-completed-scientific-evidence
+          path: retrieved/
+          retention-days: 30

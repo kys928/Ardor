@@ -97,6 +97,7 @@ def evaluate_clean_family(
     *,
     name: str,
     prompt_transform=None,
+    trace_generation: bool = False,
 ) -> dict[str, Any]:
     model.eval()
     route_total: Counter[str] = Counter()
@@ -152,6 +153,25 @@ def evaluate_clean_family(
             "passed": passed,
             "failures": failures,
         })
+        if trace_generation:
+            # Mounted historical generate() has exactly one loop break: EOS/EOT.
+            # Its SHA is pinned by the v14a15 driver before using this inference.
+            # No decoding, stopping or score is changed here.
+            token_ids = generated["token_ids"]
+            if not eval_prompt or not history.enc(tok, eval_prompt):
+                stop_reason = "empty_prompt"
+            elif len(token_ids) < int(args.max_gen_tokens):
+                stop_reason = "natural_eos_or_eot"
+            elif len(token_ids) == int(args.max_gen_tokens):
+                stop_reason = "generation_budget_exhausted"
+            else:
+                raise RuntimeError("Historical generation exceeded its budget")
+            outputs[-1]["generation_trace"] = {
+                "token_ids": [int(v) for v in token_ids],
+                "generated_tokens": len(token_ids),
+                "stop_reason": stop_reason,
+                "generation_budget": int(args.max_gen_tokens),
+            }
 
     n = max(1, len(outputs))
     family_success = {

@@ -13,6 +13,7 @@ import traceback
 import runpod_worker as shared
 
 RUNNER = "v14a14_stronger_supervision_controlled"
+REPAIR_RUNNER = "v14a15_exact_exposure_controlled"
 ENTRY = shared.REPO_ROOT / "Erratum" / "v14a14_controlled_eos_train.py"
 REVIEW = shared.REPO_ROOT / "Erratum" / "v14a14_promotion_gate.py"
 
@@ -22,8 +23,11 @@ def run() -> int:
     job_id = shared.safe_id(job.get("id"), "job.id")
     control_run_id = shared.safe_id(job.get("_control_run_id") or job_id, "control_run_id")
     task = job.get("task")
-    if not isinstance(task, dict) or task.get("runner") != RUNNER:
-        raise ValueError(f"This worker only supports task.runner={RUNNER}")
+    if not isinstance(task, dict) or task.get("runner") not in (RUNNER, REPAIR_RUNNER):
+        raise ValueError("This worker only supports the two fixed-purpose supervision diagnostics")
+    runner = task["runner"]
+    repair = runner == REPAIR_RUNNER
+    designation = "v14a15" if repair else "v14a14"
     if set(task) != {"runner"}:
         raise ValueError("No arbitrary training options allowed in v14a14 GPU experiment")
     run_dir = shared.CONTROL_ROOT / job_id / control_run_id
@@ -33,16 +37,19 @@ def run() -> int:
     status = run_dir / "status.json"
     output = (
         shared.PERSISTENT_ROOT / "training/runs"
-        / f"v14a14_stronger_supervision_{control_run_id}"
+        / (f"v14a15_exact_exposure_{control_run_id}" if repair else
+           f"v14a14_stronger_supervision_{control_run_id}")
     )
     command = [
         sys.executable, str(ENTRY), "--one-review-diagnostic",
         "--verify-parent-sha256", "--output-dir", str(output),
     ]
+    if repair:
+        command.append("--exact-exposure-repair")
     started = {
         "schema_version": 1,
         "job_id": job_id, "control_run_id": control_run_id,
-        "runner": RUNNER, "state": "running",
+        "runner": runner, "state": "running",
         "started_at": shared.utc_now(),
         "host": socket.gethostname(), "repo_root": str(shared.REPO_ROOT),
         "persistent_root": str(shared.PERSISTENT_ROOT),
@@ -59,6 +66,17 @@ def run() -> int:
                 "log_path": str(log_file),
             })
             return rc
+        if repair:
+            shared.atomic_json(status, {
+                **started, "state": "completed", "returncode": 0,
+                "completed_at": shared.utc_now(), "log_path": str(log_file),
+                "result_path": str(output / "v14a15_posttraining_diagnostic.json"),
+                "candidate_manifest_path": str(output /
+                    "exact_causal_80/candidate/v14a15_causal_u0040_candidate.manifest.json"),
+                "evaluation_status": "historical_panel_regression_only",
+                "automatic_promotion": False,
+            })
+            return 0
         review_command = [
             sys.executable, str(REVIEW), "prepare",
             "--run-dir", str(output),

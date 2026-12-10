@@ -83,6 +83,7 @@ def eos_supervised_batch(
 def eos_continuation_ce(
     model, tok: Tokenizer, rows: Sequence[dict[str, Any]],
     device: torch.device, *, max_len: int, pad_id: int,
+    trace_signal: bool = False,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     x, y, batch_meta = eos_supervised_batch(
         rows, tok, max_len=max_len, pad_id=pad_id,
@@ -94,16 +95,41 @@ def eos_continuation_ce(
     )
     mask = y != -100
     top1 = float((torch.argmax(logits, dim=-1)[mask] == y[mask]).float().mean().detach().item())
-    return loss, {
+    stats = {
         "tokens": int(mask.sum().item()),
         "top1_rate": top1,
         **batch_meta,
     }
+    if trace_signal:
+        # Diagnostic only. Detach all logits; do not alter CE or gradients.
+        with torch.no_grad():
+            end_mask = y == base.EXPECTED_SPECIAL_IDS[END_TOKEN]
+            first_positions = mask.long().argmax(dim=1)
+            row_indices = torch.arange(y.shape[0], device=y.device)
+            first_logits = logits.detach()[row_indices, first_positions]
+            first_labels = y[row_indices, first_positions]
+            end_logits = logits.detach()[end_mask]
+            end_labels = y[end_mask]
+            if end_logits.shape[0] != len(rows):
+                raise RuntimeError("Expected exactly one terminal EOS per supervised row")
+            first_nll = F.cross_entropy(first_logits, first_labels, reduction="none")
+            end_nll = F.cross_entropy(end_logits, end_labels, reduction="none")
+            stats["signal_trace"] = {
+                "first_token_mean_nll": float(first_nll.mean().item()),
+                "first_token_top1": float((first_logits.argmax(dim=-1) == first_labels).float().mean().item()),
+                "first_token_mean_probability": float((-first_nll).exp().mean().item()),
+                "own_target_eos_mean_nll": float(end_nll.mean().item()),
+                "own_target_eos_mean_probability": float((-end_nll).exp().mean().item()),
+                "own_target_eos_top1": float((end_logits.argmax(dim=-1) == end_labels).float().mean().item()),
+                "answer_token_counts": [int(v) - 1 for v in mask.sum(dim=1).tolist()],
+            }
+    return loss, stats
 
 
 def snapshot(
     *, arm_name: str, update: int, model, tok, train_rows, holdout,
     device, history, eval_args, special, args, arm_dir,
+    trace_generation: bool = False,
 ) -> dict[str, Any]:
     standard = prev.make_snapshot(
         arm_name=arm_name,
@@ -118,18 +144,67 @@ def snapshot(
         special=special,
         args=args,
         arm_dir=arm_dir,
+        trace_generation=trace_generation,
     )
     distinct = audit.evaluate_separately(
         model=model, tok=tok, target_holdout=holdout, device=device,
         history=history, args=args, arm_dir=arm_dir, update=update,
     )
-    return {**standard, "generalization": distinct}
+    result = {**standard, "generalization": distinct}
+    if trace_generation:
+        outputs = json.loads(
+            (arm_dir / f"gradient_clipping_outputs_u{update:04d}.json").read_text()
+        )
+        traces = [r["generation_trace"] for r in outputs]
+        result["natural_stop_trace"] = {
+            "rows": len(traces),
+            "stop_counts": dict(Counter(r["stop_reason"] for r in traces)),
+            "mean_generated_tokens": sum(r["generated_tokens"] for r in traces) / len(traces),
+        }
+        if update in (0, 20, TOTAL_UPDATES):
+            own = audit.reference_boundary_termination_probs(
+                model, tok, train_rows, device, max_len=args.max_len,
+            )
+            prev.write_json(arm_dir / f"own_target_eos_u{update:04d}.json", own)
+            result["own_target_boundary_eos"] = {
+                k: v for k,v in own.items() if k != "values"
+            }
+        if update == TOTAL_UPDATES:
+            extended_args = argparse.Namespace(**vars(eval_args))
+            extended_args.max_gen_tokens = 128
+            extended = prev.evaluate_clean_family(
+                model, tok, holdout, device, history, extended_args, special,
+                name="v14a15_extended_greedy_128", trace_generation=True,
+            )
+            if [r["id"] for r in outputs] != [r["id"] for r in extended["outputs"]]:
+                raise RuntimeError("Extended generation row order mismatch")
+            for old, new in zip(outputs, extended["outputs"]):
+                a = old["generation_trace"]
+                b = new["generation_trace"]
+                if b["token_ids"][:len(a["token_ids"])] != a["token_ids"]:
+                    raise RuntimeError("Extended greedy output changed the 72-token prefix")
+                if a["stop_reason"] == "natural_eos_or_eot" and a["token_ids"] != b["token_ids"]:
+                    raise RuntimeError("Extended generation continued past original EOS")
+            prev.write_json(arm_dir / "extended_greedy_128_u0040.json", extended)
+            result["extended_greedy_128"] = {
+                "rows": len(extended["outputs"]),
+                "stop_counts": dict(Counter(
+                    r["generation_trace"]["stop_reason"] for r in extended["outputs"]
+                )),
+                "automated_rubric_success_count": extended["success_count"],
+                "prefix_matches_original_72": True,
+                "diagnostic_only_not_a_promotion_score": True,
+            }
+    return result
 
 
 def run_one_arm(
     *, arm_name: str, target_rows, target_holdout, tok,
     history, eval_args, special, args, output_dir,
     candidate_checkpoint_hook=None,
+    sampler_factory=None,
+    probe_updates=None,
+    trace_signal: bool = False,
 ) -> dict[str, Any]:
     if arm_name not in ARMS:
         raise ValueError("Unknown EOS ablation arm")
@@ -149,19 +224,31 @@ def run_one_arm(
         [p for p in model.parameters() if p.requires_grad],
         lr=PEAK_LR, weight_decay=args.weight_decay,
     )
-    sampler = pulse.TargetPulseSampler(target_rows, seed=args.seed + 801)
+    factory = sampler_factory if sampler_factory is not None else pulse.TargetPulseSampler
+    sampler = factory(target_rows, seed=args.seed + 801)
+    selected_probes = tuple(PROBE_UPDATES if probe_updates is None else probe_updates)
+    if not {0, TOTAL_UPDATES}.issubset(selected_probes) or any(
+        u < 0 or u > TOTAL_UPDATES for u in selected_probes
+    ):
+        raise ValueError("Invalid probe update sequence")
+    if trace_signal and arm_name != "explicit_eos":
+        raise ValueError("Signal trace requires the explicit-EOS objective")
     lr_args = argparse.Namespace(**vars(args))
     lr_args.lr = PEAK_LR
     lr_args.max_updates = prev.V14A6_LR_HORIZON
     device = torch.device(args.device)
     prev.write_json(arm_dir / "run_config.json", {
-        "arm": arm_name, "only_variable": "append_one_supervised_eos_label",
+        "arm": arm_name, "only_variable": (
+            "sample_schedule" if sampler_factory is not None
+            else "append_one_supervised_eos_label"
+        ),
         "explicit_eos": arm_name == "explicit_eos",
         "parent": base.canonical_parent_reference(),
         "strict_load": strict_load, "checkpoint_meta": checkpoint_meta,
         "train_ids": [str(row["id"]) for row in target_rows],
         "batch_seed": args.seed + 801,
-        "pulse_updates": TOTAL_UPDATES, "probe_updates": list(PROBE_UPDATES),
+        "pulse_updates": TOTAL_UPDATES, "probe_updates": list(selected_probes),
+        "sampler": factory.__name__, "trace_signal": trace_signal,
         "optimizer": "fresh AdamW, all parameters trainable",
         "lr": PEAK_LR, "lr_horizon": prev.V14A6_LR_HORIZON,
         "warmup_updates": args.warmup_updates, "min_lr_ratio": args.min_lr_ratio,
@@ -181,9 +268,11 @@ def run_one_arm(
             base.set_lr(optimizer, lr)
             optimizer.zero_grad(set_to_none=True)
             ce_func = base.continuation_ce if arm_name == "no_eos" else eos_continuation_ce
+            trace_kwargs = {"trace_signal": True} if trace_signal else {}
             loss, stats = ce_func(
                 model, tok, batch, device,
                 max_len=args.max_len, pad_id=base.EXPECTED_SPECIAL_IDS["<pad>"],
+                **trace_kwargs,
             )
             if not torch.isfinite(loss).item():
                 raise RuntimeError(f"Nonfinite CE for {arm_name} u{update}")
@@ -207,12 +296,13 @@ def run_one_arm(
                     f"ce={rec['ce']:.6f} norm={raw_grad_norm:.3f}",
                     flush=True,
                 )
-        if update in PROBE_UPDATES:
+        if update in selected_probes:
             s = snapshot(
                 arm_name=arm_name, update=update,
                 model=model, tok=tok, train_rows=target_rows,
                 holdout=target_holdout, device=device, history=history,
                 eval_args=eval_args, special=special, args=args, arm_dir=arm_dir,
+                trace_generation=trace_signal,
             )
             snapshots[update] = s
             prev.append_jsonl(arm_dir / "trajectory.jsonl", s)

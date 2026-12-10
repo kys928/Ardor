@@ -1,0 +1,1 @@
+Run one exact-exposure controlled diagnostic using the unchanged reviewed 80-case corpus, strict canonical parent, frozen historical regression panel, and bounded previous GPU ceiling. No canonical replacement or automatic promotion. CPU qualification mandatory on exact commit.

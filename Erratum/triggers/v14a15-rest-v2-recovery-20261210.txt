@@ -1,0 +1,3 @@
+Single bounded recovery after two failed pre-allocation DNS attempts on retired REST v1. REST v2 read-only authenticated admission and migration tests mandatory. Reuse previously qualified immutable training image, no model/signal change, original storage, $1.20/hour cap, 60 minutes.
+Recovery retry 2: correct CI-only pytest dependency and invocation after seven v2 unit tests passed; all original admission and compute limits retained.
+Capacity admission: check live local stock and published secure prices, including the two previously allowlisted A100 types. Allocate only eligible stock within unchanged cap and volume placement; otherwise stop explicitly as BLOCKED_CAPACITY.

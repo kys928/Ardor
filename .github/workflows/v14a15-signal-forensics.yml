@@ -1,0 +1,67 @@
+name: v14a15 read-only signal forensics
+on:
+  push:
+    branches:
+      - research/v14a15-signal-integrity-repair-20261210
+    paths:
+      - '.github/workflows/v14a15-signal-forensics.yml'
+      - 'Erratum/v14a15_signal_forensics.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      RUNPOD_S3_ACCESS_KEY_ID: ${{ secrets.RUNPOD_S3_ACCESS_KEY_ID }}
+      RUNPOD_S3_SECRET_ACCESS_KEY: ${{ secrets.RUNPOD_S3_SECRET_ACCESS_KEY }}
+      RUNPOD_NETWORK_VOLUME_ID: ${{ vars.RUNPOD_NETWORK_VOLUME_ID }}
+      RUNPOD_DATACENTER_ID: ${{ vars.RUNPOD_DATACENTER_ID }}
+      RUNPOD_S3_ENDPOINT: ${{ vars.RUNPOD_S3_ENDPOINT }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Install CPU tokenizer and read-only storage dependency
+        run: |
+          python -m pip install --disable-pip-version-check boto3
+          python - <<'PY'
+          import tomllib, subprocess, sys
+          with open('uv.lock','rb') as f: lock=tomllib.load(f)
+          versions={p['version'] for p in lock['package'] if p['name']=='tokenizers'}
+          if len(versions)!=1: raise RuntimeError('Cannot resolve exact locked tokenizer library')
+          subprocess.check_call([sys.executable,'-m','pip','install','tokenizers=='+versions.pop()])
+          PY
+      - name: Retrieve exact mounted tokenizer, historical evaluator and prior-run snapshots (read-only)
+        run: |
+          python - <<'PY'
+          import boto3, os
+          from pathlib import Path
+          from botocore.config import Config
+          dc=os.environ['RUNPOD_DATACENTER_ID'].lower()
+          c=boto3.client('s3',endpoint_url=os.environ.get('RUNPOD_S3_ENDPOINT') or f'https://s3api-{dc}.runpod.io/',region_name=dc,aws_access_key_id=os.environ['RUNPOD_S3_ACCESS_KEY_ID'],aws_secret_access_key=os.environ['RUNPOD_S3_SECRET_ACCESS_KEY'],config=Config(signature_version='s3v4',retries={'max_attempts':6,'mode':'standard'}))
+          bucket=os.environ['RUNPOD_NETWORK_VOLUME_ID']
+          root=Path('forensics_source')
+          files={'tokenizer_v9.json':'Ardor/tokenizer_v9.json','historical_trainer.py':'Ardor/training/scripts/ardor_v14a2_local_anti_loop_margin_trainer.py'}
+          prefix='Ardor/training/runs/v14a14_stronger_supervision_run-1792926702-5107b65b/'
+          for arm in ('original_80','causal_80'):
+              for name in ['train_steps.jsonl']+[f'generalization_diagnostic_u{u:04d}.json' for u in (0,20,40)]:
+                  rel=f'{arm}/explicit_eos/{name}'
+                  files['run/'+rel]=prefix+rel
+          for rel,key in files.items():
+              size=c.head_object(Bucket=bucket,Key=key)['ContentLength']
+              if size>16*1024*1024: raise RuntimeError('Unexpected oversized source: '+rel)
+              data=c.get_object(Bucket=bucket,Key=key)['Body'].read()
+              if len(data)!=size: raise RuntimeError('Truncated source: '+rel)
+              dst=root/rel;dst.parent.mkdir(parents=True,exist_ok=True);dst.write_bytes(data)
+              print('READ',rel,size)
+          PY
+      - name: Audit verified tokenization, exposure and intermediate evaluation
+        run: python -m Erratum.v14a15_signal_forensics --source forensics_source --output forensics_report/report.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v14a15-signal-forensics
+          path: forensics_report/
+          retention-days: 30

@@ -17,12 +17,13 @@ import argparse
 import base64
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import secrets
 import time
 from typing import Any
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 try:
@@ -32,7 +33,7 @@ try:
 except ImportError as exc:
     raise SystemExit("boto3 is required: python -m pip install boto3") from exc
 
-RUNPOD_REST = "https://rest.runpod.io/v1"
+RUNPOD_REST = "https://api.runpod.io/v2"
 ACTIVE_PREFIX = "ardor-control/active/"
 HISTORY_PREFIX = "ardor-control/history/"
 RUNS_PREFIX = "ardor-control/runs/"
@@ -90,6 +91,13 @@ def load_job(path: Path) -> dict[str, Any]:
     return payload
 
 
+class RunPodAPIError(RuntimeError):
+    def __init__(self, method: str, path: str, status: int, detail: str):
+        self.status = status
+        self.detail = detail
+        super().__init__(f"RunPod API {method} {path} failed: HTTP {status}: {detail}")
+
+
 def runpod_request(
     method: str,
     path: str,
@@ -114,9 +122,7 @@ def runpod_request(
         detail = exc.read().decode("utf-8", errors="replace")
         if allow_not_found and exc.code == 404:
             return None
-        raise RuntimeError(
-            f"RunPod API {method} {path} failed: HTTP {exc.code}: {detail}"
-        ) from exc
+        raise RunPodAPIError(method, path, exc.code, detail) from exc
 
 
 def s3_client():
@@ -492,18 +498,131 @@ def list_active_records() -> list[tuple[str, dict[str, Any]]]:
     return rows
 
 
+def v2_pod_body(payload: dict[str, Any], gpu_id: str) -> dict[str, Any]:
+    """Translate the existing validated internal manifest to REST v2 wire format.
+
+    Keep the internal v1-shaped manifest for legacy runner selection/tests; no
+    v1 field is sent over the wire. Unknown inputs fail closed.
+    """
+    supported = {
+        "name", "computeType", "cloudType", "gpuTypeIds", "gpuTypePriority",
+        "gpuCount", "dataCenterIds", "dataCenterPriority", "networkVolumeId",
+        "volumeMountPath", "containerDiskInGb", "dockerEntrypoint",
+        "dockerStartCmd", "ports", "env", "interruptible", "templateId",
+        "imageName", "containerRegistryAuthId",
+    }
+    if set(payload) - supported:
+        raise ValueError(f"Unmapped RunPod fields: {sorted(set(payload) - supported)}")
+    if payload["computeType"] != "GPU" or payload["gpuCount"] != 1:
+        raise ValueError("Only validated single-GPU manifests are supported")
+    if payload.get("interruptible"):
+        raise ValueError("RunPod v2 does not support interruptible Pods; refusing silent on-demand conversion")
+    if gpu_id not in payload["gpuTypeIds"]:
+        raise ValueError("GPU is outside the manifest allowlist")
+    if len(payload["dataCenterIds"]) != 1:
+        raise ValueError("This control plane requires the volume's single pinned data center")
+    if not payload["networkVolumeId"] or payload["volumeMountPath"] != "/workspace":
+        raise ValueError("Original Network Volume must remain mounted at /workspace")
+    body = {
+        "name": payload["name"],
+        "gpu": {"id": gpu_id, "count": 1},
+        "cloud": payload["cloudType"],
+        "disk": payload["containerDiskInGb"],
+        "dataCenterIds": list(payload["dataCenterIds"]),
+        "mounts": {"network": [{"volumeId": payload["networkVolumeId"],
+                                 "path": payload["volumeMountPath"]}]},
+        "entrypoint": list(payload["dockerEntrypoint"]),
+        "cmd": list(payload["dockerStartCmd"]),
+        "ports": list(payload["ports"]),
+        "env": dict(payload["env"]),
+    }
+    if payload.get("imageName"):
+        body["image"] = payload["imageName"]
+    elif payload.get("templateId"):
+        body["templateId"] = payload["templateId"]
+    else:
+        raise ValueError("Missing image or template")
+    if payload.get("containerRegistryAuthId"):
+        body["registry"] = payload["containerRegistryAuthId"]
+    return body
+
+
+def verify_volume_and_list_pods(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    volume = runpod_request("GET", f"/network-volumes/{payload['networkVolumeId']}")
+    if not isinstance(volume, dict) or volume.get("id") != payload["networkVolumeId"]:
+        raise RuntimeError("RunPod v2 returned an unexpected Network Volume")
+    if volume.get("dataCenter") != payload["dataCenterIds"][0]:
+        raise RuntimeError("Network Volume is not in the pinned data center")
+    pods = []
+    cursor = None
+    seen = set()
+    from urllib.parse import urlencode
+    while True:
+        path = "/pods?limit=100"
+        if cursor is not None:
+            path += "&" + urlencode({"cursor": cursor})
+        page = runpod_request("GET", path)
+        if not isinstance(page, dict) or not isinstance(page.get("pods"), list):
+            raise RuntimeError("Unexpected v2 list-pods response")
+        pods.extend(page["pods"])
+        pagination = page.get("pagination") or {}
+        if not pagination.get("hasNextPage"):
+            return pods
+        cursor = pagination.get("nextCursor")
+        if not cursor or cursor in seen:
+            raise RuntimeError("Invalid RunPod pagination cursor")
+        seen.add(cursor)
+
+
+def create_v2_pod(payload: dict[str, Any]) -> dict[str, Any]:
+    """One bounded allocation; fallback only after explicit no-capacity 400.
+    Never retry a timeout/DNS/5xx or malformed success, since POST may have landed.
+    """
+    # Validate all translations before any network mutation.
+    bodies = [v2_pod_body(payload, gpu_id) for gpu_id in payload["gpuTypeIds"]]
+    existing = verify_volume_and_list_pods(payload)
+    if any(p.get("name") == payload["name"] and p.get("status") != "TERMINATED"
+           for p in existing):
+        raise RuntimeError("Existing same-name Pod; refusing a duplicate paid allocation")
+    last = None
+    for body in bodies:
+        try:
+            pod = runpod_request("POST", "/pods", body)
+        except RunPodAPIError as exc:
+            last = exc
+            if exc.status == 400 and "no longer any instances available" in exc.detail.lower():
+                print(json.dumps({"gpu_capacity_rejected": body["gpu"]["id"]}), flush=True)
+                continue
+            raise
+        if not isinstance(pod, dict) or not pod.get("id"):
+            raise RuntimeError("Ambiguous Pod creation response; do not retry without checking the account")
+        return pod
+    raise RuntimeError(f"No approved GPU available in the original data center: {last}")
+
+
 def pod_cost(pod: dict[str, Any]) -> float | None:
-    raw = pod.get("adjustedCostPerHr")
-    if raw is None:
-        raw = pod.get("costPerHr")
-    if raw is None:
+    raw = pod.get("cost")
+    if raw is None or isinstance(raw, bool):
         return None
-    return float(raw)
+    try:
+        value = float(raw)
+    except (ValueError, TypeError):
+        return None
+    return value if math.isfinite(value) and value > 0 else None
 
 
 def delete_pod(pod_id: str) -> str:
-    result = runpod_request("DELETE", f"/pods/{pod_id}", allow_not_found=True)
-    return "already_absent" if result is None else "deleted"
+    pod_id = safe_id(pod_id, "pod_id")
+    runpod_request("DELETE", f"/pods/{pod_id}", allow_not_found=True)
+    # A successful v2 DELETE has an empty body, just like a 404. Confirm
+    # actual absence or explicit termination instead of mislabeling cleanup.
+    for attempt in range(6):
+        pod = runpod_request("GET", f"/pods/{pod_id}", allow_not_found=True)
+        if pod is None or (isinstance(pod, dict) and pod.get("status") == "TERMINATED"):
+            return "termination_verified"
+        if attempt < 5:
+            time.sleep(2)
+    raise RuntimeError(f"Pod {pod_id} termination not yet verified")
 
 
 def archive_record(
@@ -529,14 +648,29 @@ def launch_compute(job: dict[str, Any]) -> None:
     pod_id: str | None = None
     active_name = active_key(control_run_id)
     try:
-        pod = runpod_request("POST", "/pods", payload)
+        pod = create_v2_pod(payload)
         if not isinstance(pod, dict) or not pod.get("id"):
             raise RuntimeError(
                 f"RunPod create response did not contain a Pod id: {pod!r}"
             )
         pod_id = str(pod["id"])
         cost = pod_cost(pod)
-
+        if cost is None and hourly_cap is not None:
+            # Provisioning can initially omit the price. One read-only refresh
+            # is allowed; do not continue a capped run with an unknown price.
+            refreshed = runpod_request("GET", f"/pods/{pod_id}")
+            if not isinstance(refreshed, dict) or refreshed.get("id") != pod_id:
+                raise RuntimeError("Unexpected Pod response during cost verification")
+            pod = refreshed
+            cost = pod_cost(pod)
+        gpu_actual = pod.get("gpu") or {}
+        mounts_actual = (pod.get("mounts") or {}).get("network") or []
+        if (gpu_actual.get("id") not in payload["gpuTypeIds"] or
+                gpu_actual.get("count") != 1 or pod.get("cloud") != payload["cloudType"] or
+                pod.get("dataCenterId") != payload["dataCenterIds"][0] or
+                mounts_actual != [{"volumeId": payload["networkVolumeId"], "path": "/workspace"}] or
+                (payload.get("imageName") and pod.get("image") != payload["imageName"])):
+            raise RuntimeError("Allocated Pod does not match the authorized GPU, volume, placement or image")
         if hourly_cap is not None:
             if cost is None:
                 raise RuntimeError(
@@ -610,12 +744,14 @@ def launch_compute(job: dict[str, Any]) -> None:
         )
     except Exception:
         if pod_id is not None:
-            existing = read_json_object(active_name)
-            if existing is None:
-                try:
-                    delete_pod(pod_id)
-                except Exception:
-                    pass
+            # Cleanup must not depend on S3 being healthy. This attached or
+            # failed launch never intentionally leaves a billable orphan.
+            try:
+                cleanup = delete_pod(pod_id)
+                print(json.dumps({"error_path_cleanup": cleanup, "pod_id": pod_id}), flush=True)
+            except Exception as cleanup_error:
+                print(json.dumps({"cleanup_unverified_pod_id": pod_id,
+                                  "cleanup_error": str(cleanup_error)}), flush=True)
         raise
 
 
