@@ -39,6 +39,7 @@ jobs:
         run: |
           python -m py_compile scripts/runpod_control.py scripts/runpod_control_entry.py
           python -m unittest discover -s tests -p 'test_runpod_rest_v2.py' -v
+          python -m unittest discover -s tests -p 'test_v14a15_capacity_admission.py' -v
           python -m pytest -q tests/test_v14a3_runpod_runner.py tests/test_v14a4_runpod_runner.py tests/test_v14a5_runpod_runner.py
           python -m Erratum.v14a14_controlled_eos_train --preflight-only --exact-exposure-repair
       - name: Live authenticated read-only v2 and storage admission
@@ -63,7 +64,5 @@ jobs:
               raise RuntimeError('Pinned storage not readable')
           print(json.dumps({'v2_authenticated_reads':'passed','original_volume':'verified','duplicate_pods':0,'price_cap_usd_per_hour':cap,'deadline_minutes':deadline,'immutable_training_image':p['imageName'],'controller_sha':__import__('os').environ.get('GITHUB_SHA')}))
           PY
-      - name: Execute one bounded diagnostic with previously qualified immutable image
-        run: |
-          PYTHONPATH=scripts python scripts/runpod_control_entry.py execute \
-            --job runpod/jobs/ardor-v14a15-exact-exposure-u40-20261210.json
+      - name: Check live local stock and admit one bounded diagnostic if available
+        run: PYTHONPATH=scripts python scripts/runpod_v14a15_capacity_admission.py
