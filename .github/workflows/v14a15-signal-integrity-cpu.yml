@@ -35,6 +35,10 @@ jobs:
           python -m unittest discover -s tests -p 'test_v14a14_promotion_gate.py' -v
       - name: Verify actual legacy and corrected sampling, EOS gradients and generation instrumentation
         run: python -m unittest discover -s tests -p 'test_v14a15_signal_integrity.py' -v
+      - name: Verify the fresh qualification panel and promotion decision logic
+        run: |
+          python -m Erratum.v14a15_fresh_qualification
+          python -m unittest discover -s tests -p 'test_v14a15_fresh_qualification.py' -v
       - name: Pin both controlled experiment contracts
         run: |
           python -m Erratum.v14a14_controlled_eos_train --preflight-only
