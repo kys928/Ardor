@@ -164,8 +164,13 @@ def candidate_checkpoint_hook(*, model, optimizer, arm_name: str,
                 "source_arm": source_arm,
                 **({"repair_contract": extra_provenance} if extra_provenance is not None else {}),
             },
-            "promotion": {"status": "CANDIDATE_ONLY",
-                          "requires_frozen_28_case_evaluation": True},
+            "promotion": {
+                "status": "CANDIDATE_ONLY",
+                "requires_frozen_28_case_evaluation": True,
+                **({"historical_panel_is_regression_only": True,
+                    "requires_fresh_independent_evaluation": True}
+                   if designation == "v14a15" else {}),
+            },
         },
     }
     try:
@@ -206,10 +211,18 @@ def run(args) -> None:
             "secondary_generation_is_diagnostic_only": True,
             "independent_fresh_panel_required_for_promotion": True,
         }
+    success_gate = ({
+        "historical_panel": "previously evaluated; regression evidence only",
+        "target": "improve free generation with exact case exposure",
+        "prior_thresholds": {k:v for k,v in PROMOTION_CRITERIA.items()
+                             if k not in ("primary_human_review", "safety")},
+        "promotion": "retain candidate; require fresh independent factual evaluation",
+        "safety": "never overwrite canonical parent or prior candidate",
+    } if repair else PROMOTION_CRITERIA)
     if args.preflight_only:
         print(json.dumps({"contract": designation, "status": "PINNED_NOT_TRAINED",
                           "train_rows": 80, "holdout_rows": 28,
-                          "pins": pins, "success_gate": PROMOTION_CRITERIA,
+                          "pins": pins, "success_gate": success_gate,
                           **({"repair_contract": repair_contract} if repair else {})}, sort_keys=True))
         return
     # User-authorized one-review diagnostic exception. Never impersonate the
@@ -262,6 +275,19 @@ def run(args) -> None:
         historical_sha = base.sha256_file(Path(history.__file__))
         if historical_sha != repair_contract["historical_evaluator_sha256"]:
             raise RuntimeError("Mounted evaluator changed since exact forensic audit")
+        for row in corrected + holdout:
+            p = row["prompt"]
+            y = row["chosen"]
+            prefix = base.encode(tok, p)
+            target = base.encode(tok, y)
+            if prefix != history.enc(tok, p):
+                raise RuntimeError(f"Training/generation prefix mismatch: {row['id']}")
+            if base.encode(tok, p + " " + y) != prefix + target:
+                raise RuntimeError(f"Spaced prompt/answer boundary changed: {row['id']}")
+            if len(prefix) + len(target) + 1 > args.max_len:
+                raise RuntimeError(f"Repair target would truncate: {row['id']}")
+            if set(target) & set(base.EXPECTED_SPECIAL_IDS.values()):
+                raise RuntimeError(f"Unexpected special token inside target: {row['id']}")
         from Erratum import ardor_v14a6_learning_dynamics_probe as pulse
         from Erratum.v14a15_exact_exposure import ExactExposureSampler, schedule_digest
         legacy = pulse.TargetPulseSampler(corrected, seed=args.seed + 801)
@@ -305,10 +331,16 @@ def run(args) -> None:
             "by_family": by_family,
         }
     root = Path(args.output_dir)
+    if repair:
+        import shutil
+        from Erratum.canonical_contract_v14a2 import CANONICAL_CHECKPOINT_SIZE
+        root.parent.mkdir(parents=True, exist_ok=True)
+        if shutil.disk_usage(root.parent).free < CANONICAL_CHECKPOINT_SIZE + 1024**3:
+            raise RuntimeError("Insufficient mounted storage for one retained candidate")
     root.mkdir(parents=True, exist_ok=not repair)
     prev.write_json(root / f"{designation}_frozen_experiment.json", {
         "pins": pins, "review": review,
-        "retention": PROMOTION_CRITERIA, "arms": [label for label, _ in arms],
+        "retention": success_gate, "arms": [label for label, _ in arms],
         **({"repair_contract": repair_contract} if repair else {}),
         "same_train_prompts": True, "same_seed": args.seed,
         "target_token_exposure_per_single_dataset_pass": token_exposure,
