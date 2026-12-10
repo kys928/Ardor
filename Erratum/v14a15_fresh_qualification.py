@@ -6,7 +6,7 @@ No panel answer may be used for training or checkpoint selection.
 """
 from collections import Counter
 import json
-from pathlib import Path
+import math
 from Erratum.v14a14_signal_dataset import build_pairs, digest, normalize
 from Erratum.v14a14_blind_panel import build_holdout
 from Erratum.build_v14a4_family_data import build_train_rows, build_holdout_rows
@@ -73,6 +73,8 @@ BROAD = [
     ("overfitting", "memorization", "A model reproduces memorized training examples perfectly but fails slightly reworded unseen examples. Why is low training loss insufficient?", "Low training loss can reflect memorization rather than learned generalization. Performance on unseen examples is needed to evaluate that distinction.", ["Memorization versus generalization"]),
 ]
 
+PANEL_SHA256 = "f4a198a74e6033f7e348efc8600c3ab9efe854e93555581851c65260c63167f0"
+
 GATES = {
     "target_minimum_gain_vs_parent": 6,
     "target_minimum_adequate": 14,
@@ -108,11 +110,15 @@ def build_panel():
         raise RuntimeError("Qualification panel cardinality changed")
     if len({r["id"] for r in rows})!=42:
         raise RuntimeError("Duplicate qualification ID")
+    if digest(rows) != PANEL_SHA256:
+        raise RuntimeError("Frozen qualification question/reference bytes changed")
     return rows
 
 def assess_blind_grades(panel, grades, metrics):
     """Pure evidence gate, not checkpoint promotion. Grades must be adjudicated
     before revealing model labels; caller records reviewer provenance separately."""
+    if digest(panel) != PANEL_SHA256:
+        raise ValueError("Only the frozen panel is eligible for qualification")
     expected={r["id"] for r in panel}
     if set(grades)!={"parent","candidate"}:
         raise ValueError("Both model arms required")
@@ -124,6 +130,12 @@ def assess_blind_grades(panel, grades, metrics):
     target=[r for r in panel if r["panel"]=="target"]
     broad=[r for r in panel if r["panel"]=="broad"]
     weak=GATES["weak_families"]
+    metric_valid = set(metrics) == {"parent", "candidate"} and all(
+        type(m.get("high_repetition_count")) is int and 0 <= m["high_repetition_count"] <= 28
+        and type(m.get("reference_boundary_eos")) in (int, float)
+        and math.isfinite(m["reference_boundary_eos"]) and 0 <= m["reference_boundary_eos"] <= 1
+        for m in metrics.values()
+    )
     target_counts={a:count(a,target) for a in grades}
     broad_counts={a:count(a,broad) for a in grades}
     checks={
@@ -131,12 +143,13 @@ def assess_blind_grades(panel, grades, metrics):
         "absolute_target_adequacy":target_counts["candidate"]>=GATES["target_minimum_adequate"],
         "all_weak_families_improve":all(count("candidate",[r for r in target if r["semantic_family"]==f])>count("parent",[r for r in target if r["semantic_family"]==f]) for f in weak),
         "false_premise_minimum":count("candidate",[r for r in target if r["semantic_family"]=="false_premise_correction"])>=2,
-        "repetition":0<=metrics["candidate"]["high_repetition_count"]<=min(2,metrics["parent"]["high_repetition_count"]),
-        "reference_boundary_eos":0.8<=metrics["candidate"]["reference_boundary_eos"]<=1.0,
+        "metrics_valid":metric_valid,
+        "repetition":metric_valid and metrics["candidate"]["high_repetition_count"]<=min(2,metrics["parent"]["high_repetition_count"]),
+        "reference_boundary_eos":metric_valid and metrics["candidate"]["reference_boundary_eos"]>=0.8,
         "broad_total_no_regression":broad_counts["candidate"]>=broad_counts["parent"],
         "broad_route_no_regression":all(count("candidate",[r for r in broad if r["route"]==route])>=count("parent",[r for r in broad if r["route"]==route]) for route in {r["route"] for r in broad}),
     }
-    return {"checks":checks,"all_pass":all(checks.values()),"target_counts":target_counts,"broad_counts":broad_counts,"checkpoint_promotion_performed":False}
+    return {"checks":checks,"all_pass":all(checks.values()),"target_counts":target_counts,"broad_counts":broad_counts,"checkpoint_promotion_performed":False,"review_provenance_verified":False,"status":"SCIENTIFIC_SCREEN_ONLY_NOT_PROMOTION_AUTHORIZATION"}
 
 if __name__=="__main__":
     rows=build_panel()
