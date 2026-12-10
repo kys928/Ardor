@@ -25,6 +25,8 @@ def summarize_lengths(rows, tok):
         prompt = tok.encode(row["prompt"], add_special_tokens=False).ids
         answer = tok.encode(row["chosen"], add_special_tokens=False).ids
         joint = tok.encode(row["prompt"] + row["chosen"], add_special_tokens=False).ids
+        spaced_joint = tok.encode(row["prompt"] + " " + row["chosen"], add_special_tokens=False).ids
+        default_prompt = tok.encode(row["prompt"]).ids
         canonical_prompt = row["prompt"].rstrip()
         if not canonical_prompt.endswith("\n-"):
             canonical_prompt += "\n-"
@@ -37,6 +39,8 @@ def summarize_lengths(rows, tok):
             "context_would_truncate":len(prompt)+len(answer)+1>768,
             "train_eval_prompt_ids_match":prompt==eval_ids,
             "separate_vs_joint_tokenization_equal":prompt+answer==joint,
+            "separate_vs_spaced_joint_equal":prompt+answer==spaced_joint,
+            "default_prompt_vs_explicit_no_specials_equal":default_prompt==prompt,
             "answer_special_ids":[x for x in answer if x in EXPECTED_SPECIAL_IDS.values()],
         })
     return {
@@ -47,6 +51,8 @@ def summarize_lengths(rows, tok):
         "truncated_contexts":sum(x["context_would_truncate"] for x in encoded),
         "prompt_id_mismatches":sum(not x["train_eval_prompt_ids_match"] for x in encoded),
         "separate_vs_joint_differences":sum(not x["separate_vs_joint_tokenization_equal"] for x in encoded),
+        "separate_vs_spaced_joint_differences":sum(not x["separate_vs_spaced_joint_equal"] for x in encoded),
+        "default_vs_no_specials_prompt_differences":sum(not x["default_prompt_vs_explicit_no_specials_equal"] for x in encoded),
         "answers_containing_special_ids":sum(bool(x["answer_special_ids"]) for x in encoded),
         "rows":encoded,
     }
@@ -94,7 +100,7 @@ def historical_source(path):
     functions={}
     for node in ast.walk(tree):
         if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef)) and node.name in {
-            "generate","special_ids","build_argparser","encode","make_prompt","format_prompt"
+            "generate","special_ids","build_argparser","encode","enc","dec","clean","model_logits","make_prompt","format_prompt"
         }:
             functions[node.name]=ast.get_source_segment(src,node)
     if "generate" not in functions:
@@ -133,7 +139,8 @@ def main():
     for k,v in report["historical_run"].items():
         print("RUN_AUDIT",k,json.dumps({x:y for x,y in v.items() if x!="sampled_ids"},sort_keys=True))
     print("HISTORICAL_GENERATE_BEGIN")
-    print(hist["functions"]["generate"])
+    for name in ("enc","dec","clean","model_logits","special_ids","generate"):
+        print(hist["functions"].get(name, f"{name}: not defined directly"))
     print("HISTORICAL_GENERATE_END")
 
 if __name__=="__main__":
