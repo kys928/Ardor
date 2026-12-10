@@ -445,7 +445,7 @@ def _token_ids_for_terms(tokenizer: Tokenizer, terms: set[str]) -> set[int]:
             tid = tokenizer.token_to_id(cand)
             if tid is not None:
                 ids.add(tid)
-        enc = tokenizer.encode(t).ids
+        enc = tokenizer.encode(t, add_special_tokens=False).ids
         if enc:
             ids.add(enc[0])
     _jlog(logging.DEBUG, "[tok] token_ids_for_terms", terms=len(terms), ids=len(ids))
@@ -456,7 +456,7 @@ def _token_ids_for_chars(tokenizer: Tokenizer, chars: set[str]) -> set[int]:
     ids: set[int] = set()
     for ch in chars:
         try:
-            enc = tokenizer.encode(ch).ids
+            enc = tokenizer.encode(ch, add_special_tokens=False).ids
             if enc:
                 ids.add(enc[0])
         except Exception:
@@ -1006,7 +1006,7 @@ class ArdorCore:
                 else:
                     parts.append(f"<|assistant|>\n{msg}\n<|eot|>\n")
             user_text = self._clean_for_history(user_text)
-            parts.append(f"<|user|>\n{user_text}\n<|eot|>\n<|assistant|>\n")
+            parts.append(f"<|user|>\n{user_text}\n<|eot|>\n<|assistant|>")
             return "".join(parts)
 
         parts = [f"System: {sys_block}\n\n"]
@@ -1334,7 +1334,8 @@ class ArdorCore:
         }
 
         ctx = int(self.model_ctx_len or 2048)
-        safety = int(os.environ.get("ARDOR_CTX_SAFETY", "96"))
+        safety = max(0, int(os.environ.get("ARDOR_CTX_SAFETY", "96")))
+        eos_like = {token for token in (self._eos_id, self._eot_id) if token is not None}
 
         sys_primer = (persona_primer or "")
         if hippocampus_context:
@@ -1342,9 +1343,19 @@ class ArdorCore:
 
         composed = self._build_chat_prompt(sys_primer, orig_user_prompt)
         enc = self.tokenizer.encode(composed)
-        ids = torch.tensor([enc.ids], device=self.device)
+        # Preserve the tokenizer's leading BOS and explicit EOTs between turns.
+        # Remove terminal tokens added by the post-processor to keep the assistant turn open.
+        encoded_ids = enc.ids
+        added_tokens = enc.special_tokens_mask
+        end = len(encoded_ids)
+        while end and added_tokens[end - 1] and encoded_ids[end - 1] in eos_like:
+            end -= 1
+        prompt_ids = encoded_ids[max(0, end - ctx):end]
+        if not prompt_ids:
+            raise ValueError("Native chat prompt produced no input tokens")
+        ids = torch.tensor([prompt_ids], device=self.device)
 
-        prompt_tok_len = len(enc.ids)
+        prompt_tok_len = len(prompt_ids)
         ctx_cap = max(1, ctx - prompt_tok_len - safety)
 
         if max_new_tokens is None or int(max_new_tokens) <= 0:
@@ -1355,8 +1366,7 @@ class ArdorCore:
         else:
             max_new_tokens = min(int(max_new_tokens), ctx_cap)
 
-        min_new_tokens = int(min_new_tokens)
-        max_new_tokens = max(min_new_tokens, int(max_new_tokens))
+        min_new_tokens = max(0, min(int(min_new_tokens), int(max_new_tokens)))
         self.gen_max_tokens = int(max_new_tokens)
 
         want = _keywords(orig_user_prompt, self.stopwords)
@@ -1368,11 +1378,7 @@ class ArdorCore:
         early_q = EarlyQuestionTamer(self.tokenizer, until_tokens=60, penalty=0.8)
         nblock.reset()
 
-        eos_id = _find_eos_id(self.tokenizer)
-        eot_id = self.tokenizer.token_to_id("<|eot|>")
-        eos_like = [t for t in (eos_id, eot_id) if t is not None]
-
-        generated = ids[0].tolist()
+        generated = list(prompt_ids)
         prompt_len = len(generated)
         first_token = True
         eos_bias_steps = 32
@@ -1396,7 +1402,7 @@ class ArdorCore:
             p_local = max(0.05, min(0.999, float(p) * float(aet_top_p_scale)))
             rp_pen = max(1.0, min(2.0, float(rep_penalty) * float(aet_rep_scale)))
 
-            for step in range(self.gen_max_tokens):
+            for step in range(max_new_tokens):
                 with torch.no_grad():
                     logits = _model_forward(ids)[:, -1, :]
 
@@ -1453,7 +1459,7 @@ class ArdorCore:
                                 logits[0, eos_tok] -= 3.0
 
                     ArdorCore._apply_top_k_(logits, top_k)
-                    frac = step / max(1, self.gen_max_tokens - 1)
+                    frac = step / max(1, max_new_tokens - 1)
                     dyn_temp = max(min_temp, temp_local * (0.7 + 0.3 * (1 - frac)))
                     probs = torch.softmax(logits / max(dyn_temp, 1e-5), dim=-1)
 
@@ -1482,9 +1488,8 @@ class ArdorCore:
                 if new_len >= max_new_tokens:
                     break
 
-                if eos_like and (next_tok in eos_like) and new_len >= min_new_tokens:
-                    if stop_on_eos or True:
-                        break
+                if stop_on_eos and next_tok in eos_like and new_len >= min_new_tokens:
+                    break
 
                 ids = torch.tensor([generated], device=self.device)
 
@@ -1511,9 +1516,8 @@ class ArdorCore:
         rel1 = _jaccard(want, got1)
 
         if rel1 < relevance_floor and not auto_pick:
-            enc2 = self.tokenizer.encode(composed)
-            ids = torch.tensor([enc2.ids], device=self.device)
-            generated = ids[0].tolist()
+            ids = torch.tensor([prompt_ids], device=self.device)
+            generated = list(prompt_ids)
             first_token = True
             nblock.reset()
 

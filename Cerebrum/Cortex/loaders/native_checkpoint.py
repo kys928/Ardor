@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from typing import Any, Dict, List, Optional, Tuple, Union
+from zipfile import is_zipfile
 
 import torch
 
@@ -220,20 +221,49 @@ def read_checkpoint_meta(raw) -> dict:
     if not isinstance(raw, dict):
         return meta
 
+    wrapper = raw.get("meta")
+    if not isinstance(wrapper, dict):
+        wrapper = {}
+    model_config = wrapper.get("model_config")
+    if model_config is not None:
+        if not isinstance(model_config, dict):
+            raise ValueError("Checkpoint meta.model_config must be an object")
+        meta["model_config"] = dict(model_config)
+
     top_keys = [
         "arch", "vocab_size", "hidden_size", "hidden", "n_layers", "layers", "n_heads", "heads",
         "ff_mult", "max_len", "dropout", "attn_dropout", "resid_dropout", "layernorm_eps",
         "use_rope", "rope_theta", "tokenizer_path", "tokenizer_vocab_size", "tokenizer_hash",
-        "tokenizer_sha256", "positional_encoding",
+        "tokenizer_sha256", "tokenizer_special_ids", "positional_encoding",
     ]
-    for src in (raw.get("meta") if isinstance(raw.get("meta"), dict) else {},
-                raw.get("model_config") if isinstance(raw.get("model_config"), dict) else {},
-                raw.get("config") if isinstance(raw.get("config"), dict) else {}, raw):
+    for src in (model_config, wrapper, raw.get("model_config"), raw.get("config"), raw):
         if not isinstance(src, dict):
             continue
         for k in top_keys:
             if k in src and k not in meta:
                 meta[k] = src[k]
+
+    tokenizer_contract = wrapper.get("tokenizer_contract")
+    if isinstance(tokenizer_contract, dict):
+        for field in ("path", "vocab_size", "sha256", "special_ids"):
+            if field in tokenizer_contract:
+                meta.setdefault(f"tokenizer_{field}", tokenizer_contract[field])
+    canonical_parent = wrapper.get("canonical_parent")
+    if isinstance(canonical_parent, dict):
+        for field in ("path", "vocab_size", "sha256", "special_ids"):
+            key = f"tokenizer_{field}"
+            if key in canonical_parent:
+                meta.setdefault(key, canonical_parent[key])
+    special_ids = wrapper.get("special_ids")
+    if isinstance(special_ids, dict) and "tokenizer_special_ids" not in meta:
+        legacy_tokens = {
+            "pad_id": "<pad>", "unk_id": "<unk>", "bos_id": "<bos>", "eos_id": "<eos>",
+            "user_id": "<|user|>", "assistant_id": "<|assistant|>",
+            "system_id": "<|system|>", "eot_id": "<|eot|>",
+        }
+        meta["tokenizer_special_ids"] = {
+            token: special_ids[name] for name, token in legacy_tokens.items() if name in special_ids
+        }
 
     cfg = raw.get("config")
     if isinstance(cfg, dict):
@@ -296,11 +326,14 @@ def describe_model(
     return desc
 
 
+def read_native_checkpoint(model_path: str, *, weights_only: bool = False):
+    # Training checkpoints may contain optimizer tensors that inference never uses.
+    # Map ZIP storage on CPU so those tensors never occupy device memory.
+    return torch.load(model_path, map_location="cpu", mmap=is_zipfile(model_path), weights_only=weights_only)
+
+
 def load_native_decoder(model_path: str, device: str, *, allow_partial_load: bool = False):
-    try:
-        raw = torch.load(model_path, map_location=device, weights_only=False)
-    except TypeError:
-        raw = torch.load(model_path, map_location=device)
+    raw = read_native_checkpoint(model_path)
     checkpoint_meta = read_checkpoint_meta(raw)
 
     if isinstance(raw, torch.nn.Module):
@@ -318,13 +351,23 @@ def load_native_decoder(model_path: str, device: str, *, allow_partial_load: boo
 
     sd = resolve_state_dict_from_raw(raw)
     model = None
-    try:
-        arch = checkpoint_meta.get("arch") or checkpoint_meta.get("model")
-        if arch in MODEL_REGISTRY:
-            cfg = ArdorConfig.from_dict(checkpoint_meta)
-            model = MODEL_REGISTRY[arch](cfg)
-    except Exception:
-        model = None
+    declared_config = checkpoint_meta.get("model_config")
+    if declared_config is not None:
+        arch = declared_config.get("arch", "ArdorDecoder")
+        if arch not in MODEL_REGISTRY:
+            raise ValueError(f"Unsupported native checkpoint architecture: {arch!r}")
+        for name, alias in (("hidden_size", "hidden"), ("n_layers", "layers"), ("n_heads", "heads")):
+            if name not in declared_config and alias not in declared_config:
+                raise ValueError(f"Checkpoint meta.model_config is missing {name}")
+        model = MODEL_REGISTRY[arch](ArdorConfig.from_dict(declared_config))
+    else:
+        try:
+            arch = checkpoint_meta.get("arch") or checkpoint_meta.get("model")
+            if arch in MODEL_REGISTRY:
+                cfg = ArdorConfig.from_dict(checkpoint_meta)
+                model = MODEL_REGISTRY[arch](cfg)
+        except (KeyError, TypeError, ValueError):
+            model = None
 
     if model is None:
         vocab, hidden, layers, max_len = infer_dims_from_state(sd)

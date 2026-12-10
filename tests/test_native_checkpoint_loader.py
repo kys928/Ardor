@@ -11,6 +11,7 @@ for path in (str(ROOT), str(CORTEX)):
         sys.path.insert(0, path)
 
 from Cerebrum.Cortex.ardor_config import ArdorConfig
+from Cerebrum.Cortex.broca_decoder import ArdorDecoder
 import Cerebrum.Cortex.loaders.native_checkpoint as native_checkpoint
 
 
@@ -85,4 +86,38 @@ def test_load_native_decoder_invalid_checkpoint_n_heads_raises_clear_error(tmp_p
     _write_fallback_checkpoint(ckpt, hidden_size=1536, meta={"hidden_size": 1536, "n_heads": 25, "vocab_size": 8})
 
     with pytest.raises(ValueError, match="Invalid checkpoint head count: hidden_size=1536 is not divisible by n_heads=25"):
+        native_checkpoint.load_native_decoder(str(ckpt), "cpu")
+
+
+@pytest.mark.parametrize("zip_serialization", [True, False])
+def test_native_decoder_round_trips_declared_attention_and_logits(tmp_path, zip_serialization):
+    model = ArdorDecoder(ArdorConfig(
+        vocab_size=32, hidden_size=48, n_layers=2, n_heads=4, max_len=32, dropout=0.0, use_rope=True,
+    )).eval()
+    ckpt = tmp_path / "training-wrapper.pt"
+    torch.save(
+        {"model": model.state_dict(), "optimizer": {}, "meta": {"model_config": model.cfg.to_dict()}},
+        ckpt,
+        _use_new_zipfile_serialization=zip_serialization,
+    )
+
+    restored, schema, _, _ = native_checkpoint.load_native_decoder(str(ckpt), "cpu")
+
+    assert schema["strict_loaded"]
+    assert schema["heads"] == 4
+    assert restored.cfg.to_dict() == model.cfg.to_dict()
+    tokens = torch.tensor([[2, 4, 8, 7, 5]])
+    with torch.inference_mode():
+        torch.testing.assert_close(restored(tokens), model(tokens), rtol=0, atol=0)
+
+
+def test_native_decoder_rejects_missing_head_count_in_declared_config(tmp_path):
+    config = ArdorConfig(vocab_size=32, hidden_size=48, n_layers=2, n_heads=4, max_len=32)
+    model = ArdorDecoder(config)
+    meta = config.to_dict()
+    del meta["n_heads"]
+    ckpt = tmp_path / "invalid-wrapper.pt"
+    torch.save({"model": model.state_dict(), "meta": {"model_config": meta}}, ckpt)
+
+    with pytest.raises(ValueError, match="meta.model_config is missing n_heads"):
         native_checkpoint.load_native_decoder(str(ckpt), "cpu")
