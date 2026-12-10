@@ -39,7 +39,12 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, default_collate
+
+if __package__:
+    from .chat_format import clean_chat_text, encode_open_chat, render_chat_prompt
+else:
+    from chat_format import clean_chat_text, encode_open_chat, render_chat_prompt
 
 # -------------------------
 # Environment
@@ -240,74 +245,37 @@ class SFTExampleDataset(Dataset):
         self.seq_len = int(seq_len)
         self.tok = build_simple_tokenizer(tokenizer_json)
         self.sp = tokenizer_special_ids(tokenizer_json)
+        self.prompt_keys = set()
         self.examples = self._load_examples()
 
-    def _enc_plain(self, text: str) -> List[int]:
-        return list(self.tok.encode(text).ids)
-
-    def _enc_no_special(self, text: str) -> List[int]:
-        ids = self._enc_plain(text)
-        bos = self.sp["bos_id"]
-        eos = self.sp["eos_id"]
-        if bos is not None and ids and ids[0] == bos:
-            ids = ids[1:]
-        if eos is not None and ids and ids[-1] == eos:
-            ids = ids[:-1]
-        return ids
-
     def _pack_one(self, obj: Dict[str, Any]) -> Tuple[List[int], List[int]]:
-        user_id = self.sp["user_id"]
-        assistant_id = self.sp["assistant_id"]
-        system_id = self.sp["system_id"]
-        eot_id = self.sp["eot_id"]
-        bos_id = self.sp["bos_id"]
-        eos_id = self.sp["eos_id"]
-        if user_id is None or assistant_id is None:
-            raise ValueError("Tokenizer missing <|user|> or <|assistant|> special ids needed for SFT.")
+        prompt = obj.get("prompt") or ""
+        response = clean_chat_text(obj.get("response") or "")
+        if not clean_chat_text(prompt) or not response:
+            raise ValueError("SFT requires a nonempty prompt and response")
 
-        prompt = str(obj.get("prompt", ""))
-        response = str(obj.get("response", ""))
-        system = str(obj.get("system", "")).strip()
+        eot_id, eos_id = self.sp["eot_id"], self.sp["eos_id"]
+        stop_ids = {token for token in (eot_id, eos_id) if token is not None}
+        if not stop_ids:
+            raise ValueError("SFT requires a tokenizer with an EOT or EOS token")
+        rendered = render_chat_prompt(self.tok, obj.get("system"), prompt)
+        prefix = encode_open_chat(self.tok, rendered, stop_ids)
+        if eot_id is not None and prefix and prefix[-1] == self.sp["assistant_id"]:
+            complete = encode_open_chat(self.tok, f"{rendered}\n{response}\n<|eot|>", stop_ids)
+            if complete[:len(prefix)] != prefix or complete[-1] != eot_id:
+                raise ValueError("Tokenizer changed the open assistant prefix when appending the response")
+            target = complete[len(prefix):]
+        else:
+            target = self.tok.encode(response, add_special_tokens=False).ids + [eot_id if eot_id is not None else eos_id]
 
-        ids: List[int] = []
-        labels: List[int] = []
-        if bos_id is not None:
-            ids.append(bos_id)
-            labels.append(-100)
-        if system:
-            ids.append(system_id if system_id is not None else user_id)
-            labels.append(-100)
-            sys_ids = self._enc_no_special(system)
-            ids.extend(sys_ids)
-            labels.extend([-100] * len(sys_ids))
-            if eot_id is not None:
-                ids.append(eot_id)
-                labels.append(-100)
-        ids.append(user_id)
-        labels.append(-100)
-        p_ids = self._enc_no_special(prompt)
-        ids.extend(p_ids)
-        labels.extend([-100] * len(p_ids))
-        if eot_id is not None:
-            ids.append(eot_id)
-            labels.append(-100)
-        ids.append(assistant_id)
-        labels.append(-100)
-        r_ids = self._enc_no_special(response)
-        ids.extend(r_ids)
-        labels.extend(r_ids)
-        if eot_id is not None:
-            ids.append(eot_id)
-            labels.append(eot_id)
-        elif eos_id is not None:
-            ids.append(eos_id)
-            labels.append(eos_id)
-
-        ids = ids[:self.seq_len + 1]
-        labels = labels[:self.seq_len + 1]
-        if len(ids) < 2:
-            raise ValueError("Degenerate SFT example after packing.")
-        return ids, labels
+        if stop_ids.intersection(target[:-1]):
+            raise ValueError("SFT response contains a turn terminator before its end")
+        prompt_budget = self.seq_len + 1 - len(target)
+        if prompt_budget < 2 or not prefix:
+            raise ValueError("SFT response does not fit in the context with a prompt")
+        # Match inference's left truncation and keep every response label and its stop.
+        prefix = prefix[-prompt_budget:]
+        return prefix + target, [-100] * len(prefix) + target
 
     def _load_examples(self) -> List[Tuple[np.ndarray, np.ndarray]]:
         out = []
@@ -316,8 +284,16 @@ class SFTExampleDataset(Dataset):
                 line = line.strip()
                 if not line:
                     continue
-                obj = json.loads(line)
-                ids, labels = self._pack_one(obj)
+                try:
+                    obj = json.loads(line)
+                    if not isinstance(obj, dict) or any(
+                        not isinstance(obj.get(key, ""), str) for key in ("prompt", "response", "system")
+                    ):
+                        raise ValueError("Expected an object with string prompt, response and optional system")
+                    ids, labels = self._pack_one(obj)
+                except ValueError as exc:
+                    raise ValueError(f"{self.path}:{line_no}: {exc}") from exc
+                self.prompt_keys.add(" ".join(clean_chat_text(obj["prompt"]).casefold().split()))
                 x = np.full((self.seq_len,), fill_value=self.sp["pad_id"] or 0, dtype=np.int64)
                 y = np.full((self.seq_len,), fill_value=-100, dtype=np.int64)
                 xin = ids[:-1]
@@ -336,6 +312,13 @@ class SFTExampleDataset(Dataset):
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
         x, y = self.examples[idx]
         return torch.from_numpy(x.copy()), torch.from_numpy(y.copy())
+
+
+def collate_sft(examples):
+    inputs, labels = default_collate(examples)
+    width = labels.ne(-100).any(dim=0).nonzero(as_tuple=True)[0][-1].item() + 1
+    return inputs[:, :width], labels[:, :width]
+
 
 # -------------------------
 # Losses / eval
@@ -362,39 +345,30 @@ def repeated_ngram_unlikelihood_loss(logits: torch.Tensor, targets: torch.Tensor
     Penalize assigning high probability to target tokens that would complete a repeated n-gram.
     This is a lightweight training-time anti-loop term, not a full sequence-level objective.
     """
-    B, T, V = logits.shape
+    T = logits.shape[1]
     if T < ngram or ngram < 2:
         return logits.new_zeros(())
     start_t = max(ngram - 1, T - tail)
-    log_probs = F.log_softmax(logits, dim=-1)
-    losses: List[torch.Tensor] = []
-    for b in range(B):
-        y = targets[b]
-        for t in range(start_t, T):
-            prefix = y[max(0, t - ngram + 1):t]
-            if prefix.numel() != ngram - 1:
+    repeated = []
+    for batch_idx, row in enumerate(targets.detach().tolist()):
+        seen = set()
+        for end in range(ngram - 1, T):
+            gram = tuple(row[end + 1 - ngram:end + 1])
+            if min(gram) < 0:
                 continue
-            cand = y[t]
-            if cand.item() < 0:
-                continue
-            repeated = False
-            for j in range(0, t - ngram + 1):
-                prev = y[j:j + ngram - 1]
-                if prev.numel() != ngram - 1:
-                    continue
-                if torch.equal(prev, prefix) and y[j + ngram - 1].item() == cand.item():
-                    repeated = True
-                    break
-            if repeated:
-                p = log_probs[b, t, cand].exp().clamp(max=1 - 1e-6)
-                losses.append(-torch.log1p(-p))
-    if not losses:
+            if end >= start_t and gram in seen:
+                repeated.append((batch_idx, end, gram[-1]))
+            seen.add(gram)
+    if not repeated:
         return logits.new_zeros(())
-    return torch.stack(losses).mean()
+    batch_indices, positions, tokens = torch.tensor(repeated, device=logits.device).unbind(dim=1)
+    probabilities = logits[batch_indices, positions].float().softmax(dim=-1)
+    repeat_prob = probabilities.gather(1, tokens[:, None]).clamp(max=1 - 1e-6)
+    return -torch.log1p(-repeat_prob).mean()
 
 
 @torch.no_grad()
-def sample_generate(model: nn.Module, prompt_ids: Sequence[int], max_new_tokens: int, eos_id: Optional[int], top_p: float = 0.9, temperature: float = 0.9) -> List[int]:
+def sample_generate(model: nn.Module, prompt_ids: Sequence[int], max_new_tokens: int, eos_id: Optional[int], top_p: float = 0.9, temperature: float = 0.9, *, eot_id: Optional[int] = None) -> List[int]:
     device = next(model.parameters()).device
     ids = torch.tensor([list(prompt_ids)], dtype=torch.long, device=device)
     model.eval()
@@ -415,7 +389,7 @@ def sample_generate(model: nn.Module, prompt_ids: Sequence[int], max_new_tokens:
             next_local = torch.multinomial(sorted_probs, num_samples=1)
             next_id = sorted_idx.gather(-1, next_local)
         ids = torch.cat([ids, next_id], dim=1)
-        if eos_id is not None and int(next_id.item()) == int(eos_id):
+        if next_id.item() in (eos_id, eot_id):
             break
     return ids[0].tolist()
 
@@ -587,6 +561,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--val_tokens", type=Path, default=DEFAULT_VAL_BIN)
     ap.add_argument("--val_meta", type=Path, default=DEFAULT_VAL_META)
     ap.add_argument("--sft_jsonl", type=Path, default=None)
+    ap.add_argument("--sft-val-jsonl", type=Path, default=None)
+    ap.add_argument("--max-updates", type=int, default=None, help="Absolute optimizer update cap for this stage")
     ap.add_argument("--tokenizer", type=Path, default=DEFAULT_TOKENIZER)
     ap.add_argument("--run_dir", type=Path, default=DEFAULT_RUN_DIR)
     ap.add_argument("--hidden_size", type=int, default=1536)
@@ -597,7 +573,10 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--use_compile", action="store_true")
     ap.add_argument("--seed", type=int, default=1337)
     ap.add_argument("--gen_probe_prompts", type=Path, default=None)
-    return ap.parse_args()
+    args = ap.parse_args()
+    if args.max_updates is not None and args.max_updates < 1:
+        ap.error("--max-updates must be positive")
+    return args
 
 
 def maybe_strip_compile_prefix(sd: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
@@ -682,6 +661,16 @@ def resolve_model_config(
     return cfg
 
 
+def restore_training_state(model, optimizer, checkpoint, meta, stage):
+    model.load_state_dict(checkpoint["model"], strict=True)
+    if stage == "sft" and meta.get("stage") != "sft":
+        # A previous objective's token count can already exceed the entire SFT budget.
+        return 0, 0, float("inf")
+    if "optimizer" in checkpoint:
+        optimizer.load_state_dict(checkpoint["optimizer"])
+    return int(meta.get("step", 0)), int(meta.get("tokens_seen", 0)), float(meta.get("best_val", float("inf")))
+
+
 # -------------------------
 # Main
 # -------------------------
@@ -736,13 +725,6 @@ def main() -> None:
 
     dec_cls = import_project_decoder()
     model = build_model(dec_cls, model_cfg).to(device)
-    if args.use_compile:
-        try:
-            model = torch.compile(model, mode="max-autotune", fullgraph=False)
-            print(f"[{now_str()}] [compile] enabled")
-        except Exception as e:
-            print(f"[{now_str()}] [compile] failed: {e}")
-
     try:
         optimizer = torch.optim.AdamW(
             model.parameters(),
@@ -765,14 +747,16 @@ def main() -> None:
     tokens_seen = 0
     best_val = float("inf")
     if resume_ckpt is not None:
-        model.load_state_dict(resume_ckpt["model"], strict=True)
-        if "optimizer" in resume_ckpt:
-            optimizer.load_state_dict(resume_ckpt["optimizer"])
-        global_step = int(resume_meta.get("step", 0))
-        tokens_seen = int(resume_meta.get("tokens_seen", 0))
-        best_val = float(resume_meta.get("best_val", best_val))
+        global_step, tokens_seen, best_val = restore_training_state(model, optimizer, resume_ckpt, resume_meta, args.stage)
         print(f"[{now_str()}] [resume] ckpt={args.resume} step={global_step} tokens_seen={tokens_seen:,}")
+        del resume_ckpt, loaded
 
+    if args.use_compile:
+        try:
+            model = torch.compile(model, mode="max-autotune", fullgraph=False)
+            print(f"[{now_str()}] [compile] enabled")
+        except Exception as e:
+            print(f"[{now_str()}] [compile] failed: {e}")
 
     train_batcher = None
     val_batcher = None
@@ -791,13 +775,21 @@ def main() -> None:
         if args.sft_jsonl is None or not args.sft_jsonl.exists():
             raise SystemExit("Stage sft requires --sft_jsonl with prompt/response JSONL.")
         ds = SFTExampleDataset(args.sft_jsonl, args.tokenizer, args.ctx)
-        n_val = max(64, int(0.02 * len(ds))) if len(ds) >= 512 else max(8, len(ds) // 10)
-        n_train = len(ds) - n_val
-        if n_train <= 0:
-            raise SystemExit("SFT dataset too small after split.")
-        train_ds, val_ds = torch.utils.data.random_split(ds, [n_train, n_val], generator=torch.Generator().manual_seed(args.seed))
-        sft_loader = DataLoader(train_ds, batch_size=cfg_stage.batch_size, shuffle=True, num_workers=2, pin_memory=True, drop_last=True)
-        sft_val_loader = DataLoader(val_ds, batch_size=cfg_stage.batch_size, shuffle=False, num_workers=2, pin_memory=True)
+        if args.sft_val_jsonl is not None:
+            train_ds = ds
+            val_ds = SFTExampleDataset(args.sft_val_jsonl, args.tokenizer, args.ctx)
+            overlap = ds.prompt_keys & val_ds.prompt_keys
+            if overlap:
+                raise SystemExit(f"SFT train and validation files share {len(overlap)} normalized prompts.")
+        else:
+            n_val = max(64, int(0.02 * len(ds))) if len(ds) >= 512 else max(8, len(ds) // 10)
+            n_train = len(ds) - n_val
+            if n_train <= 0:
+                raise SystemExit("SFT dataset too small after split.")
+            train_ds, val_ds = torch.utils.data.random_split(ds, [n_train, n_val], generator=torch.Generator().manual_seed(args.seed))
+        loader_options = dict(batch_size=cfg_stage.batch_size, num_workers=2, pin_memory=True, collate_fn=collate_sft)
+        sft_loader = DataLoader(train_ds, shuffle=True, **loader_options)
+        sft_val_loader = DataLoader(val_ds, shuffle=False, **loader_options)
 
     micro_tokens = cfg_stage.batch_size * args.ctx
     grad_accum = int(math.ceil(cfg_stage.target_tokens_per_opt_step / max(1, micro_tokens)))
@@ -807,6 +799,8 @@ def main() -> None:
     final_tokens_target = cfg_stage.max_train_tokens
     remaining_tokens = max(0, final_tokens_target - tokens_seen)
     stop_step = global_step + int(math.ceil(remaining_tokens / max(1, effective_tokens)))
+    if args.max_updates is not None:
+        stop_step = min(stop_step, args.max_updates)
     sched = WarmupCosine(cfg_stage.lr, max(1, int(cfg_stage.warmup_fraction * max(1, stop_step))), max(1, stop_step))
 
     append_jsonl(metrics_path, {
@@ -870,7 +864,7 @@ def main() -> None:
                 logits = model(x)
                 if args.stage == "sft":
                     ce = masked_ce_loss(logits, y, label_smoothing=cfg_stage.label_smoothing)
-                    ul = repeated_ngram_unlikelihood_loss(logits, torch.where(y >= 0, y, torch.zeros_like(y)), ngram=cfg_stage.ul_ngram, tail=cfg_stage.ul_tail)
+                    ul = repeated_ngram_unlikelihood_loss(logits, y, ngram=cfg_stage.ul_ngram, tail=cfg_stage.ul_tail)
                 else:
                     ce = ce_loss(logits, y, label_smoothing=cfg_stage.label_smoothing)
                     ul = repeated_ngram_unlikelihood_loss(logits, y, ngram=cfg_stage.ul_ngram, tail=cfg_stage.ul_tail)
@@ -936,11 +930,19 @@ def main() -> None:
             model.eval()
             gen_rows = []
             for prompt in probe_prompts[:3]:
-                enc = prompt_tok.encode(prompt)
-                ids = list(enc.ids)
-                out = sample_generate(model, ids, max_new_tokens=96, eos_id=sp["eos_id"], top_p=0.9, temperature=0.8)
-                gen_metrics = repetition_metrics(out)
-                gen_rows.append({"prompt": prompt, "metrics": gen_metrics, "ids_tail": out[-32:]})
+                if args.stage == "sft":
+                    serialized = render_chat_prompt(prompt_tok, "", prompt)
+                    ids = encode_open_chat(prompt_tok, serialized, {sp["eos_id"], sp["eot_id"]})
+                    eot_id = sp["eot_id"]
+                else:
+                    ids = prompt_tok.encode(prompt).ids
+                    eot_id = None
+                out = sample_generate(model, ids, max_new_tokens=96, eos_id=sp["eos_id"], eot_id=eot_id, top_p=0.9, temperature=0.8)
+                answer = out[len(ids):]
+                gen_rows.append({
+                    "prompt": prompt, "metrics": repetition_metrics(answer), "ids_tail": answer[-32:],
+                    "generation": prompt_tok.decode(answer, skip_special_tokens=True),
+                })
             append_jsonl(metrics_path, {
                 "ts": now_str(),
                 "event": "gen_eval",
