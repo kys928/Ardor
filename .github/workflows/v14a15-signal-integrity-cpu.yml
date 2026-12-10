@@ -1,0 +1,41 @@
+name: v14a15 signal-integrity CPU qualification
+on:
+  push:
+    branches:
+      - research/v14a15-signal-integrity-repair-20261210
+    paths:
+      - 'Erratum/**'
+      - 'tests/test_v14a15_signal_integrity.py'
+      - '.github/workflows/v14a15-signal-integrity-cpu.yml'
+      - 'scripts/runpod_v14a14_worker.py'
+      - 'scripts/runpod_control_entry.py'
+      - 'runpod/jobs/ardor-v14a15-*.json'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Install CPU-only test dependencies
+        run: |
+          python -m pip install --disable-pip-version-check --index-url https://download.pytorch.org/whl/cpu torch==2.7.1
+          python -m pip install --disable-pip-version-check tokenizers tqdm nltk numpy pytest boto3
+      - name: Compile edited modules
+        run: |
+          python -m py_compile Erratum/v14a15_exact_exposure.py Erratum/v14a15_signal_forensics.py Erratum/v14a14_controlled_eos_train.py Erratum/ardor_v14a10_eos_supervision_ablation.py Erratum/ardor_v14a8_lr_ablation.py Erratum/v14a4_diagnostics.py
+      - name: Run existing data and promotion regression contracts
+        run: |
+          python -m unittest discover -s tests -p 'test_v14a14_signal_contract.py' -v
+          python -m unittest discover -s tests -p 'test_v14a14_promotion_gate.py' -v
+      - name: Verify actual legacy and corrected sampling, EOS gradients and generation instrumentation
+        run: python -m unittest discover -s tests -p 'test_v14a15_signal_integrity.py' -v
+      - name: Pin both controlled experiment contracts
+        run: |
+          python -m Erratum.v14a14_controlled_eos_train --preflight-only
+          python -m Erratum.v14a14_controlled_eos_train --preflight-only --exact-exposure-repair
