@@ -1,0 +1,1 @@
+User reports pods still running. Independently inspect live account and terminate only provenance-verified leftovers of completed run-1796929989-a1fdfc10. No new GPU allocations; preserve all volumes and unrelated pods.
