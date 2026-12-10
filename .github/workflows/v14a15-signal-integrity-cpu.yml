@@ -6,6 +6,7 @@ on:
     paths:
       - 'Erratum/**'
       - 'tests/test_v14a15_signal_integrity.py'
+      - 'tests/test_v14a15_fresh_qualification.py'
       - '.github/workflows/v14a15-signal-integrity-cpu.yml'
       - 'scripts/runpod_v14a14_worker.py'
       - 'scripts/runpod_control_entry.py'
@@ -37,6 +38,7 @@ jobs:
         run: python -m unittest discover -s tests -p 'test_v14a15_signal_integrity.py' -v
       - name: Verify the fresh qualification panel and promotion decision logic
         run: |
+          test -f tests/test_v14a15_fresh_qualification.py
           python -m Erratum.v14a15_fresh_qualification
           python -m unittest discover -s tests -p 'test_v14a15_fresh_qualification.py' -v
       - name: Pin both controlled experiment contracts
