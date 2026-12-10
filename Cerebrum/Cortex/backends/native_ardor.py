@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -35,8 +34,7 @@ class NativeArdorBackend(ModelBackend):
             allow_partial_load=allow_partial_load,
         )
 
-        requested_tok = tokenizer_path if (tokenizer_path and os.path.isfile(tokenizer_path)) else None
-        self.tokenizer, self._tokenizer_path = load_tokenizer_matching_vocab(repo_root, requested_tok, want_vocab, meta)
+        self.tokenizer, self._tokenizer_path = load_tokenizer_matching_vocab(repo_root, tokenizer_path, want_vocab, meta)
         try:
             name = type(self.tokenizer.model).__name__.lower()
             if name == "bpe" and getattr(self.tokenizer, "decoder", None) is None:
