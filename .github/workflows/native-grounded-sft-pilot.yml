@@ -1,0 +1,66 @@
+name: Verify grounded native Ardor answers
+on:
+  push:
+    branches:
+      - verification/native-sft-20261210
+    paths:
+      - Erratum/triggers/native-grounded-sft-pilot.txt
+
+permissions:
+  contents: read
+concurrency:
+  group: ardor-native-sft-pilot
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: |
+          python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.11.0+cpu
+          python -m pip install --no-cache-dir numpy tokenizers==0.22.2 boto3 pytest
+      - name: Check pinned reading source, train and heldout splits, and RunPod request contract
+        env:
+          PYTHONPATH: ${{ github.workspace }}/Cerebrum/Cortex:${{ github.workspace }}/scripts:${{ github.workspace }}
+          OMP_NUM_THREADS: '2'
+        run: |
+          python -m pytest -q tests/test_native_sft_signal.py tests/test_runpod_rest_v2.py tests/test_v14a5_runpod_runner.py
+          python -m Erratum.ardor_grounded_sft_pilot --directory "$RUNNER_TEMP/ardor-grounded" --tokenizer Cerebrum/ProjectTokenizer/ardor_tokenizer/tokenizer_v9.json
+
+  train-and-evaluate:
+    needs: qualify
+    runs-on: ubuntu-latest
+    timeout-minutes: 48
+    env:
+      PYTHONPATH: scripts
+      RUNPOD_API_KEY: ${{ secrets.RUNPOD_API_KEY }}
+      RUNPOD_S3_ACCESS_KEY_ID: ${{ secrets.RUNPOD_S3_ACCESS_KEY_ID }}
+      RUNPOD_S3_SECRET_ACCESS_KEY: ${{ secrets.RUNPOD_S3_SECRET_ACCESS_KEY }}
+      RUNPOD_NETWORK_VOLUME_ID: ${{ vars.RUNPOD_NETWORK_VOLUME_ID }}
+      RUNPOD_DATACENTER_ID: ${{ vars.RUNPOD_DATACENTER_ID }}
+      RUNPOD_S3_ENDPOINT: ${{ vars.RUNPOD_S3_ENDPOINT }}
+      RUNPOD_ALLOWED_GPU_TYPES: ${{ vars.RUNPOD_ALLOWED_GPU_TYPES }}
+      RUNPOD_MAX_HOURLY_USD: ${{ vars.RUNPOD_MAX_HOURLY_USD }}
+      RUNPOD_MAX_RUNTIME_MINUTES: ${{ vars.RUNPOD_MAX_RUNTIME_MINUTES }}
+      RUNPOD_STATUS_POLL_SECONDS: ${{ vars.RUNPOD_STATUS_POLL_SECONDS }}
+      RUNPOD_CONTAINER_REGISTRY_AUTH_ID: ${{ vars.RUNPOD_CONTAINER_REGISTRY_AUTH_ID }}
+      RUNPOD_IMAGE_NAME: ghcr.io/kys928/ardor-runpod:sha-8c72ff9abf898e6aa0451d60961117f70b6a4b03
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python -m pip install --no-cache-dir boto3
+      - name: Run one bounded pilot, verify termination and read retained evidence
+        run: python scripts/runpod_native_sft_admit.py --grounded
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ardor-grounded-sft-pilot-evidence
+          path: pilot-evidence/
+          if-no-files-found: error
+          retention-days: 30

@@ -125,8 +125,37 @@ def evaluate(directory, checkpoint, tokenizer_path, device, label):
         "pairs": len(pairs), "natural_stops": sum(row["natural_stop"] for row in rows),
         "off_route_n": len(off_route), "off_route_high_repetition": sum(row["repetition"] > 0.25 for row in off_route),
     }
+    reading = []
+    runtime = []
+    reading_path = directory / "reading.jsonl"
+    if reading_path.is_file():
+        reading_pairs = defaultdict(list)
+        reading_rows = load_rows(reading_path)
+        for source in reading_rows:
+            answer, stopped, repetition = generate(source["prompt"], budget=24)
+            exact = normalize(answer) in {normalize(reference) for reference in source["answers"]}
+            reading_pairs[source["pair"]].append(exact)
+            reading.append({"id": source["id"], "pair": source["pair"], "title": source["title"], "question": source["question"],
+                            "answer": answer, "references": source["answers"], "exact": exact,
+                            "natural_stop": stopped, "repetition": repetition})
+        summary.update({"reading_n": len(reading), "reading_exact": sum(row["exact"] for row in reading),
+                        "reading_natural_stops": sum(row["natural_stop"] for row in reading),
+                        "reading_complete_pairs": sum(len(outcomes) == 2 and all(outcomes) for outcomes in reading_pairs.values())})
+        for index, source in enumerate(reading_rows[:4]):
+            core.chat_turns.clear()
+            torch.manual_seed(928 + index)
+            try:
+                answer = core.generate_text(source["prompt"], persona_primer="", max_new_tokens=24,
+                                            log_response=False, polish_output=False)
+            except (RuntimeError, ValueError) as exc:
+                runtime.append({"id": source["id"], "error": str(exc), "exact": False})
+            else:
+                exact = normalize(answer) in {normalize(reference) for reference in source["answers"]}
+                runtime.append({"id": source["id"], "answer": answer, "references": source["answers"], "exact": exact})
+        summary.update({"runtime_reading_n": len(runtime), "runtime_reading_exact": sum(row["exact"] for row in runtime)})
     (directory / f"{label}.json").write_text(
-        json.dumps({"summary": summary, "heldout": rows, "off_route": off_route}, indent=2) + "\n", encoding="utf-8",
+        json.dumps({"summary": summary, "heldout": rows, "off_route": off_route, "reading": reading,
+                    "runtime_reading": runtime}, indent=2) + "\n", encoding="utf-8",
     )
     print(label.upper(), json.dumps(summary), flush=True)
 

@@ -11,6 +11,7 @@ from runpod_v14a15_capacity_admission import candidates
 
 
 JOB_ID = "native-sft-pilot-20261210"
+GROUNDED_JOB_ID = "native-grounded-sft-20261210"
 
 
 def main():
@@ -18,11 +19,12 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-only", action="store_true")
     mode.add_argument("--retrieve", metavar="CONTROL_RUN_ID")
+    mode.add_argument("--grounded", action="store_true")
     args = parser.parse_args()
     if args.retrieve:
         run_id = control.safe_id(args.retrieve, "control_run_id")
         archived = control.read_json_object(control.history_key(run_id))
-        if not archived or archived.get("job_id") != JOB_ID or archived.get("control_run_id") != run_id:
+        if not archived or archived.get("job_id") not in {JOB_ID, GROUNDED_JOB_ID} or archived.get("control_run_id") != run_id:
             raise RuntimeError("The archived run does not belong to this pilot")
         retrieve(run_id)
         return
@@ -42,16 +44,18 @@ def main():
         raise SystemExit("No compatible GPU stock in the original volume datacenter within the cap")
 
     job = control.load_job(Path("runpod/jobs/ardor-v14a15-exact-exposure-u40-20261210.json"))
-    job["id"] = JOB_ID
-    job["task"] = {"runner": "native_sft_pilot"}
+    job_id = GROUNDED_JOB_ID if args.grounded else JOB_ID
+    time_limit = 35 if args.grounded else 55
+    job["id"] = job_id
+    job["task"] = {"runner": "native_grounded_sft_pilot" if args.grounded else "native_sft_pilot"}
     job["gpu"]["type_ids"] = gpu_ids
-    job["limits"] = {"max_hourly_usd": cap, "timeout_minutes": 55}
+    job["limits"] = {"max_hourly_usd": cap, "timeout_minutes": time_limit}
     payload, cost, timeout, _, lifecycle = control.validate_compute(job)
-    if lifecycle != "attached" or cost > 1.20 or timeout > 55:
+    if lifecycle != "attached" or cost > 1.20 or timeout > time_limit:
         raise RuntimeError("The admitted job must be a bounded attached pilot")
     control.verify_volume_and_list_pods(payload)
     status = control.launch_compute(job)
-    if not status or status.get("state") != "completed" or status.get("job_id") != JOB_ID:
+    if not status or status.get("state") != "completed" or status.get("job_id") != job_id:
         raise RuntimeError("No verified completed record for this pilot")
     retrieve(control.safe_id(status["control_run_id"], "control_run_id"))
 
