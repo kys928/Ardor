@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
-import tempfile
+import os
 import runpod_control_entry  # registers fixed-purpose runners
 import runpod_control as control
 
@@ -52,8 +52,13 @@ def main():
     print(json.dumps({"capacity_admission":audit,"eligible_gpu_types":ids,"cap":cap,
                       "deadline_minutes":deadline},sort_keys=True),flush=True)
     if not ids:
-        print("BLOCKED_CAPACITY: no catalog-listed compatible approved GPU at original volume location within price cap",flush=True)
-        return
+        message = "BLOCKED_CAPACITY: no catalog-listed compatible approved GPU at original volume location within price cap. No GPU allocated; training did not run."
+        print(message,flush=True)
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a", encoding="utf-8") as handle:
+                handle.write("## " + message + "\n")
+        raise SystemExit(78)
     job["gpu"]["type_ids"] = ids
     control.validate_compute(job)
     print("CAPACITY_ADMITTED: one attached bounded diagnostic; actual allocation still subject to provider acceptance",flush=True)
