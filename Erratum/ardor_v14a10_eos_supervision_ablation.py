@@ -150,7 +150,52 @@ def snapshot(
         model=model, tok=tok, target_holdout=holdout, device=device,
         history=history, args=args, arm_dir=arm_dir, update=update,
     )
-    return {**standard, "generalization": distinct}
+    result = {**standard, "generalization": distinct}
+    if trace_generation:
+        outputs = json.loads(
+            (arm_dir / f"gradient_clipping_outputs_u{update:04d}.json").read_text()
+        )
+        traces = [r["generation_trace"] for r in outputs]
+        result["natural_stop_trace"] = {
+            "rows": len(traces),
+            "stop_counts": dict(Counter(r["stop_reason"] for r in traces)),
+            "mean_generated_tokens": sum(r["generated_tokens"] for r in traces) / len(traces),
+        }
+        if update in (0, 20, TOTAL_UPDATES):
+            own = audit.reference_boundary_termination_probs(
+                model, tok, train_rows, device, max_len=args.max_len,
+            )
+            prev.write_json(arm_dir / f"own_target_eos_u{update:04d}.json", own)
+            result["own_target_boundary_eos"] = {
+                k: v for k,v in own.items() if k != "values"
+            }
+        if update == TOTAL_UPDATES:
+            extended_args = argparse.Namespace(**vars(eval_args))
+            extended_args.max_gen_tokens = 128
+            extended = prev.evaluate_clean_family(
+                model, tok, holdout, device, history, extended_args, special,
+                name="v14a15_extended_greedy_128", trace_generation=True,
+            )
+            if [r["id"] for r in outputs] != [r["id"] for r in extended["outputs"]]:
+                raise RuntimeError("Extended generation row order mismatch")
+            for old, new in zip(outputs, extended["outputs"]):
+                a = old["generation_trace"]
+                b = new["generation_trace"]
+                if b["token_ids"][:len(a["token_ids"])] != a["token_ids"]:
+                    raise RuntimeError("Extended greedy output changed the 72-token prefix")
+                if a["stop_reason"] == "natural_eos_or_eot" and a["token_ids"] != b["token_ids"]:
+                    raise RuntimeError("Extended generation continued past original EOS")
+            prev.write_json(arm_dir / "extended_greedy_128_u0040.json", extended)
+            result["extended_greedy_128"] = {
+                "rows": len(extended["outputs"]),
+                "stop_counts": dict(Counter(
+                    r["generation_trace"]["stop_reason"] for r in extended["outputs"]
+                )),
+                "automated_rubric_success_count": extended["success_count"],
+                "prefix_matches_original_72": True,
+                "diagnostic_only_not_a_promotion_score": True,
+            }
+    return result
 
 
 def run_one_arm(
