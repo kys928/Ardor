@@ -32,10 +32,15 @@ def load_tokenizer_matching_vocab(
         want_vocab = int(expected_vocab)
 
     def read_compatible(path: str) -> Tokenizer:
-        if expected_sha and sha256_file(path) != expected_sha:
-            raise ValueError(f"Tokenizer SHA-256 mismatch for {path}. Expected {expected_sha}")
+        data = Path(path).read_bytes()
+        if expected_sha and hashlib.sha256(data).hexdigest() != expected_sha:
+            # Git checkouts may use a different line ending for the same JSON.
+            lf = data.replace(b"\r\n", b"\n")
+            alternate = lf if lf != data else lf.replace(b"\n", b"\r\n")
+            if hashlib.sha256(alternate).hexdigest() != expected_sha:
+                raise ValueError(f"Tokenizer SHA-256 mismatch for {path}. Expected {expected_sha}")
         try:
-            tok = Tokenizer.from_file(path)
+            tok = Tokenizer.from_str(data.decode("utf-8"))
         except Exception as exc:
             raise ValueError(f"Cannot load tokenizer {path}: {exc}") from exc
         if want_vocab is not None and tok.get_vocab_size() != int(want_vocab):

@@ -245,7 +245,11 @@ def test_native_strict_vs_partial_load(tmp_path):
 def test_native_backend_verifies_pinned_tokenizer_with_same_size_alternative(tmp_path):
     pinned_path = tmp_path / "tokenizer-pinned.json"
     _write_native_tokenizer(pinned_path, vocab_size=32)
-    pinned_sha = hashlib.sha256(pinned_path.read_bytes()).hexdigest()
+    pinned_bytes = pinned_path.read_bytes()
+    pinned_sha = hashlib.sha256(pinned_bytes).hexdigest()
+    alternate_eol_path = tmp_path / "equivalent.json"
+    alternate_eol_path.write_bytes(pinned_bytes.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+    assert alternate_eol_path.read_bytes() != pinned_bytes
     alternative = json.loads(pinned_path.read_text(encoding="utf-8"))
     vocab = alternative["model"]["vocab"]
     vocab["t1"], vocab["t2"] = vocab["t2"], vocab["t1"]
@@ -267,6 +271,7 @@ def test_native_backend_verifies_pinned_tokenizer_with_same_size_alternative(tmp
     with pytest.raises(ValueError, match="Tokenizer SHA-256 mismatch"):
         load_backend(tokenizer_path=str(alternative_path), **kwargs)
     assert load_backend(tokenizer_path=None, **kwargs).tokenizer_path() == str(pinned_path)
+    assert load_backend(tokenizer_path=str(alternate_eol_path), **kwargs).tokenizer_path() == str(alternate_eol_path)
 
 
 @pytest.fixture
