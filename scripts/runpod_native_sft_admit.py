@@ -1,0 +1,65 @@
+"""Admit an owned pilot on the original RunPod volume and retrieve its evidence."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+
+import runpod_control as control
+import runpod_control_entry  # Registers the exact, fixed-purpose worker.
+from runpod_v14a15_capacity_admission import candidates
+
+
+JOB_ID = "native-sft-pilot-20261210"
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check-only", action="store_true")
+    args = parser.parse_args()
+    cap = min(control.optional_float("RUNPOD_MAX_HOURLY_USD") or 1.20, 1.20)
+    allowed = {gpu.strip() for gpu in control.required_env("RUNPOD_ALLOWED_GPU_TYPES").split(",")}
+    catalog = control.runpod_request("GET", "/catalog/gpus?include=AVAILABILITY&product=POD&count=1&cloud=SECURE")
+    gpu_ids, audit = candidates(catalog, allowed, control.required_env("RUNPOD_DATACENTER_ID"), cap)
+    # Full-state AdamW needs headroom above the 24GB class.
+    memory = {row["gpu"]: row["memory_gb"] for row in audit}
+    gpu_ids = [gpu for gpu in gpu_ids if memory[gpu] >= 32]
+    print("ADMISSION", json.dumps({"eligible": gpu_ids, "cap": cap, "catalog": audit}), flush=True)
+    if args.check_only:
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+            handle.write(f"available={'true' if gpu_ids else 'false'}\n")
+        return
+    if not gpu_ids:
+        raise SystemExit("No compatible GPU stock in the original volume datacenter within the cap")
+
+    job = control.load_job(Path("runpod/jobs/ardor-v14a15-exact-exposure-u40-20261210.json"))
+    job["id"] = JOB_ID
+    job["task"] = {"runner": "native_sft_pilot"}
+    job["gpu"]["type_ids"] = gpu_ids
+    job["limits"] = {"max_hourly_usd": cap, "timeout_minutes": 55}
+    payload, cost, timeout, _, lifecycle = control.validate_compute(job)
+    if lifecycle != "attached" or cost > 1.20 or timeout > 55:
+        raise RuntimeError("The admitted job must be a bounded attached pilot")
+    control.verify_volume_and_list_pods(payload)
+    status = control.launch_compute(job)
+    if not status or status.get("state") != "completed" or status.get("job_id") != JOB_ID:
+        raise RuntimeError("No verified completed record for this pilot")
+    run_id = control.safe_id(status["control_run_id"], "control_run_id")
+    root = f"Ardor/training/runs/native_sft_pilot_{run_id}"
+    output = Path("pilot-evidence")
+    output.mkdir()
+    for name in ("data_manifest.json", "baseline.json", "candidate.json", "decision.json", "metrics.jsonl", "run_state.json"):
+        obj = control.s3_client().get_object(Bucket=control.bucket(), Key=f"{root}/{name}")
+        if obj["ContentLength"] > 1024**2:
+            raise RuntimeError(f"Unexpected evidence size for {name}")
+        with obj["Body"] as body:
+            (output / name).write_bytes(body.read())
+    decision = json.loads((output / "decision.json").read_bytes())
+    candidate = control.s3_client().head_object(Bucket=control.bucket(), Key=f"{root}/checkpoints/ckpt_full_final.pt")
+    if candidate["ContentLength"] != decision["candidate_bytes"]:
+        raise RuntimeError("Candidate retained size differs from the verified manifest")
+    print("PILOT_DECISION", json.dumps(decision, sort_keys=True), flush=True)
+
+
+if __name__ == "__main__":
+    main()

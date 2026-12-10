@@ -643,7 +643,7 @@ def archive_record(
     internal_delete(active_key_name)
 
 
-def launch_compute(job: dict[str, Any]) -> None:
+def launch_compute(job: dict[str, Any]) -> dict[str, Any] | None:
     payload, hourly_cap, timeout_minutes, control_run_id, mode = validate_compute(job)
     pod_id: str | None = None
     active_name = active_key(control_run_id)
@@ -733,7 +733,7 @@ def launch_compute(job: dict[str, Any]) -> None:
                             f"Ardor worker failed: {json.dumps(status, sort_keys=True)}"
                         )
                     print(json.dumps({"pod_cleanup": cleanup}))
-                    return
+                    return status
             time.sleep(poll_seconds)
 
         cleanup = delete_pod(pod_id)

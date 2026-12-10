@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -63,8 +64,7 @@ class _StubBackend:
 
 
 def _write_native_tokenizer(path: Path, vocab_size: int) -> str:
-    vocab = {f"t{i}": i for i in range(vocab_size)}
-    vocab["<unk>"] = vocab_size
+    vocab = {"<unk>": 0, **{f"t{i}": i for i in range(1, vocab_size)}}
     tok = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
     tok.pre_tokenizer = Whitespace()
     tok.save(str(path))
@@ -240,6 +240,84 @@ def test_native_strict_vs_partial_load(tmp_path):
     assert desc["partial_loaded"] is True
     assert "norm.weight" in desc["missing_keys"]
     assert desc["checkpoint_path"].endswith("native_broken.pt")
+
+
+def test_native_backend_verifies_pinned_tokenizer_with_same_size_alternative(tmp_path):
+    pinned_path = tmp_path / "tokenizer-pinned.json"
+    _write_native_tokenizer(pinned_path, vocab_size=32)
+    pinned_bytes = pinned_path.read_bytes()
+    pinned_sha = hashlib.sha256(pinned_bytes).hexdigest()
+    alternate_eol_path = tmp_path / "equivalent.json"
+    alternate_eol_path.write_bytes(pinned_bytes.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+    assert alternate_eol_path.read_bytes() != pinned_bytes
+    alternative = json.loads(pinned_path.read_text(encoding="utf-8"))
+    vocab = alternative["model"]["vocab"]
+    vocab["t1"], vocab["t2"] = vocab["t2"], vocab["t1"]
+    alternative_path = tmp_path / "tokenizer-alternative.json"
+    alternative_path.write_text(json.dumps(alternative), encoding="utf-8")
+    assert Tokenizer.from_file(str(alternative_path)).get_vocab_size() == 32
+
+    checkpoint_path = tmp_path / "native.pt"
+    model = _build_native_checkpoint(checkpoint_path)
+    torch.save({
+        "model": model.state_dict(),
+        "meta": {
+            "model_config": model.model_config(),
+            "canonical_parent": {"tokenizer_sha256": pinned_sha, "tokenizer_vocab_size": 32},
+        },
+    }, checkpoint_path)
+
+    kwargs = dict(model_path=str(checkpoint_path), device="cpu", repo_root=tmp_path, backend_type="native")
+    with pytest.raises(ValueError, match="Tokenizer SHA-256 mismatch"):
+        load_backend(tokenizer_path=str(alternative_path), **kwargs)
+    assert load_backend(tokenizer_path=None, **kwargs).tokenizer_path() == str(pinned_path)
+    assert load_backend(tokenizer_path=str(alternate_eol_path), **kwargs).tokenizer_path() == str(alternate_eol_path)
+
+
+@pytest.fixture
+def native_chat_core(tmp_path):
+    tok_path = ROOT / "Cerebrum" / "ProjectTokenizer" / "ardor_tokenizer" / "tokenizer_v9.json"
+    config = ArdorConfig(vocab_size=52224, hidden_size=8, n_layers=1, n_heads=2, max_len=24)
+    model = ArdorDecoder(config)
+    checkpoint_path = tmp_path / "chat.pt"
+    torch.save({"model": model.state_dict(), "meta": {"model_config": model.model_config()}}, checkpoint_path)
+    core = pfc.ArdorCore(
+        str(checkpoint_path), str(tok_path), enable_retrieval=False, aeternum=object(), backend_family="native",
+    )
+    core.aet = None
+    return core
+
+
+def test_native_chat_opens_assistant_turn_on_initial_and_retry_forwards(native_chat_core, monkeypatch):
+    core = native_chat_core
+    tokenizer = core.tokenizer
+    assistant_id = tokenizer.token_to_id("<|assistant|>")
+    assert tokenizer.encode(core._build_chat_prompt("Hello", "Test")).ids[-1] == tokenizer.token_to_id("<eos>")
+
+    inputs = []
+    forward = core.backend.forward_logits
+
+    def capture(input_ids, attention_mask=None):
+        inputs.append(input_ids[0].tolist())
+        return forward(input_ids, attention_mask=attention_mask)
+
+    monkeypatch.setattr(core.backend, "forward_logits", capture)
+    core.generate_text("Test", persona_primer="Hello", relevance_floor=1.1, max_new_tokens=1, log_response=False)
+
+    assert len(inputs) == 2
+    assert inputs[0] == inputs[1]
+    assert inputs[0][0] == tokenizer.token_to_id("<bos>")
+    assert inputs[0][-1] == assistant_id
+    assert tokenizer.token_to_id("<|eot|>") in inputs[0]
+
+
+def test_native_chat_long_prompt_respects_context_and_generation_cap(native_chat_core, monkeypatch):
+    core = native_chat_core
+    monkeypatch.setenv("ARDOR_CTX_SAFETY", "0")
+
+    core.generate_text("long input " * 100, max_new_tokens=30, min_new_tokens=16, auto_pick=True, log_response=False)
+
+    assert core.gen_max_tokens == 1
 
 
 def test_backend_auto_detection_and_ambiguous_failure(tmp_path):

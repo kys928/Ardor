@@ -254,51 +254,36 @@ def _validate_native(cfg: RuntimeConfig) -> tuple[str, str]:
     model_path = _require_file(cfg.model_path, "Native checkpoint")
     tokenizer_path = _require_file(cfg.tokenizer_path, "Native tokenizer")
 
-    try:
-        from tokenizers import Tokenizer
-    except Exception as exc:
-        raise RuntimeError("tokenizers is required for native runtime validation") from exc
+    cortex_dir = str(cfg.repo_root / "Cerebrum" / "Cortex")
+    if cortex_dir not in sys.path:
+        sys.path.insert(0, cortex_dir)
 
-    tok = Tokenizer.from_file(str(tokenizer_path))
-    vocab_size = int(tok.get_vocab_size())
+    from loaders.native_checkpoint import (
+        infer_dims_from_state,
+        read_checkpoint_meta,
+        read_native_checkpoint,
+        resolve_state_dict_from_raw,
+    )
+    from loaders.native_tokenizer import load_tokenizer_matching_vocab
 
+    meta = {}
     ckpt_vocab = None
-    ckpt_arch = None
 
     try:
-        import torch  # type: ignore
-
-        raw = torch.load(str(model_path), map_location="cpu")
-        if isinstance(raw, dict):
-            meta = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
-            config = raw.get("config") if isinstance(raw.get("config"), dict) else {}
-
-            ckpt_vocab = (
-                raw.get("vocab_size")
-                or meta.get("vocab_size")
-                or config.get("vocab_size")
-                or config.get("vocab")
-            )
-            ckpt_arch = raw.get("arch") or meta.get("arch") or config.get("arch")
+        raw = read_native_checkpoint(str(model_path), weights_only=True)
     except Exception as exc:
         _status(f"warning: could not inspect checkpoint metadata ({exc})")
+    else:
+        meta = read_checkpoint_meta(raw)
+        ckpt_vocab = meta.get("vocab_size") or (meta.get("config") or {}).get("vocab")
+        if ckpt_vocab is None:
+            ckpt_vocab, *_ = infer_dims_from_state(resolve_state_dict_from_raw(raw))
 
-    if ckpt_vocab is not None:
-        try:
-            ckpt_vocab_int = int(ckpt_vocab)
-        except Exception as exc:
-            raise ValueError(f"checkpoint vocab metadata is not an integer: {ckpt_vocab!r}") from exc
+    _, resolved_tokenizer = load_tokenizer_matching_vocab(cfg.repo_root, str(tokenizer_path), ckpt_vocab, meta)
+    if meta.get("arch") is not None:
+        _status(f"detected native checkpoint arch: {meta['arch']}")
 
-        if ckpt_vocab_int != vocab_size:
-            raise ValueError(
-                "Tokenizer/checkpoint incompatibility: "
-                f"checkpoint vocab={ckpt_vocab_int}, tokenizer vocab={vocab_size}"
-            )
-
-    if ckpt_arch is not None:
-        _status(f"detected native checkpoint arch: {ckpt_arch}")
-
-    return str(model_path.resolve()), str(tokenizer_path.resolve())
+    return str(model_path.resolve()), resolved_tokenizer
 
 
 def _bootstrap_hf(cfg: RuntimeConfig) -> tuple[str, str | None]:

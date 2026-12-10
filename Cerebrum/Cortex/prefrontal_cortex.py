@@ -20,8 +20,10 @@ from tokenizers import Tokenizer
 
 try:
     from .ardor_config import ArdorConfig
+    from .chat_format import clean_chat_text, encode_open_chat, render_chat_prompt, strip_chat_boilerplate
 except Exception:
     from ardor_config import ArdorConfig
+    from chat_format import clean_chat_text, encode_open_chat, render_chat_prompt, strip_chat_boilerplate
 
 try:
     from .backends.factory import load_backend
@@ -445,7 +447,7 @@ def _token_ids_for_terms(tokenizer: Tokenizer, terms: set[str]) -> set[int]:
             tid = tokenizer.token_to_id(cand)
             if tid is not None:
                 ids.add(tid)
-        enc = tokenizer.encode(t).ids
+        enc = tokenizer.encode(t, add_special_tokens=False).ids
         if enc:
             ids.add(enc[0])
     _jlog(logging.DEBUG, "[tok] token_ids_for_terms", terms=len(terms), ids=len(ids))
@@ -456,7 +458,7 @@ def _token_ids_for_chars(tokenizer: Tokenizer, chars: set[str]) -> set[int]:
     ids: set[int] = set()
     for ch in chars:
         try:
-            enc = tokenizer.encode(ch).ids
+            enc = tokenizer.encode(ch, add_special_tokens=False).ids
             if enc:
                 ids.add(enc[0])
         except Exception:
@@ -960,15 +962,7 @@ class ArdorCore:
         return out
 
     def _strip_boilerplate(self, text: str) -> str:
-        t = (text or "").strip()
-        bad_leads = [
-            r"^Answer directly and concretely\.\s*No disclaimers\.\s*",
-            r"^Answer directly and concretely\.\s*",
-            r"^No disclaimers\.\s*",
-        ]
-        for pat in bad_leads:
-            t = re.sub(pat, "", t, flags=re.IGNORECASE)
-        return t.strip()
+        return strip_chat_boilerplate(text)
 
     def _should_store_in_history(self, prompt: str, resp: str, relevance_floor: float, rep3_max: float = 0.18) -> bool:
         m = self._text_metrics(resp, prompt)
@@ -979,48 +973,11 @@ class ArdorCore:
         return bool(ok)
 
     def _clean_for_history(self, text: str) -> str:
-        t = (text or "").strip()
-        for tok in ("<|system|>", "<|user|>", "<|assistant|>", "<|eot|>"):
-            t = t.replace(tok, "")
-        t = self._strip_boilerplate(t)
-        return t.strip()
+        return clean_chat_text(text)
 
     def _build_chat_prompt(self, persona_primer: str, user_text: str) -> str:
-        sys_block = (persona_primer or "").strip()
-        if not sys_block:
-            sys_block = "You are Ardor. Stay in-context. Be helpful. Speak naturally."
-
-        has_user = self.tokenizer.token_to_id("<|user|>") is not None
-        has_asst = self.tokenizer.token_to_id("<|assistant|>") is not None
-        has_eot = self.tokenizer.token_to_id("<|eot|>") is not None
-
         turns = self.chat_turns[-(self.max_chat_turns * 2) :]
-        if has_user and has_asst and has_eot:
-            parts = [f"<|system|>\n{sys_block}\n<|eot|>\n"]
-            for role, msg in turns:
-                msg = self._clean_for_history(msg)
-                if not msg:
-                    continue
-                if role == "user":
-                    parts.append(f"<|user|>\n{msg}\n<|eot|>\n")
-                else:
-                    parts.append(f"<|assistant|>\n{msg}\n<|eot|>\n")
-            user_text = self._clean_for_history(user_text)
-            parts.append(f"<|user|>\n{user_text}\n<|eot|>\n<|assistant|>\n")
-            return "".join(parts)
-
-        parts = [f"System: {sys_block}\n\n"]
-        for role, msg in turns:
-            msg = self._clean_for_history(msg)
-            if not msg:
-                continue
-            if role == "user":
-                parts.append(f"User: {msg}\n")
-            else:
-                parts.append(f"Ardor: {msg}\n")
-        user_text = self._clean_for_history(user_text)
-        parts.append(f"User: {user_text}\nArdor: ")
-        return "".join(parts)
+        return render_chat_prompt(self.tokenizer, persona_primer, user_text, turns)
 
     def _dmn_on_prompt(self, prompt: str) -> str:
         if self.dmn is None:
@@ -1334,17 +1291,20 @@ class ArdorCore:
         }
 
         ctx = int(self.model_ctx_len or 2048)
-        safety = int(os.environ.get("ARDOR_CTX_SAFETY", "96"))
+        safety = max(0, int(os.environ.get("ARDOR_CTX_SAFETY", "96")))
+        eos_like = {token for token in (self._eos_id, self._eot_id) if token is not None}
 
         sys_primer = (persona_primer or "")
         if hippocampus_context:
             sys_primer = sys_primer.rstrip() + "\n\n[CONTEXT]\n" + hippocampus_context + "\n[/CONTEXT]\n"
 
         composed = self._build_chat_prompt(sys_primer, orig_user_prompt)
-        enc = self.tokenizer.encode(composed)
-        ids = torch.tensor([enc.ids], device=self.device)
+        prompt_ids = encode_open_chat(self.tokenizer, composed, eos_like)[-ctx:]
+        if not prompt_ids:
+            raise ValueError("Native chat prompt produced no input tokens")
+        ids = torch.tensor([prompt_ids], device=self.device)
 
-        prompt_tok_len = len(enc.ids)
+        prompt_tok_len = len(prompt_ids)
         ctx_cap = max(1, ctx - prompt_tok_len - safety)
 
         if max_new_tokens is None or int(max_new_tokens) <= 0:
@@ -1355,8 +1315,7 @@ class ArdorCore:
         else:
             max_new_tokens = min(int(max_new_tokens), ctx_cap)
 
-        min_new_tokens = int(min_new_tokens)
-        max_new_tokens = max(min_new_tokens, int(max_new_tokens))
+        min_new_tokens = max(0, min(int(min_new_tokens), int(max_new_tokens)))
         self.gen_max_tokens = int(max_new_tokens)
 
         want = _keywords(orig_user_prompt, self.stopwords)
@@ -1368,11 +1327,7 @@ class ArdorCore:
         early_q = EarlyQuestionTamer(self.tokenizer, until_tokens=60, penalty=0.8)
         nblock.reset()
 
-        eos_id = _find_eos_id(self.tokenizer)
-        eot_id = self.tokenizer.token_to_id("<|eot|>")
-        eos_like = [t for t in (eos_id, eot_id) if t is not None]
-
-        generated = ids[0].tolist()
+        generated = list(prompt_ids)
         prompt_len = len(generated)
         first_token = True
         eos_bias_steps = 32
@@ -1396,7 +1351,7 @@ class ArdorCore:
             p_local = max(0.05, min(0.999, float(p) * float(aet_top_p_scale)))
             rp_pen = max(1.0, min(2.0, float(rep_penalty) * float(aet_rep_scale)))
 
-            for step in range(self.gen_max_tokens):
+            for step in range(max_new_tokens):
                 with torch.no_grad():
                     logits = _model_forward(ids)[:, -1, :]
 
@@ -1453,7 +1408,7 @@ class ArdorCore:
                                 logits[0, eos_tok] -= 3.0
 
                     ArdorCore._apply_top_k_(logits, top_k)
-                    frac = step / max(1, self.gen_max_tokens - 1)
+                    frac = step / max(1, max_new_tokens - 1)
                     dyn_temp = max(min_temp, temp_local * (0.7 + 0.3 * (1 - frac)))
                     probs = torch.softmax(logits / max(dyn_temp, 1e-5), dim=-1)
 
@@ -1482,9 +1437,8 @@ class ArdorCore:
                 if new_len >= max_new_tokens:
                     break
 
-                if eos_like and (next_tok in eos_like) and new_len >= min_new_tokens:
-                    if stop_on_eos or True:
-                        break
+                if stop_on_eos and next_tok in eos_like and new_len >= min_new_tokens:
+                    break
 
                 ids = torch.tensor([generated], device=self.device)
 
@@ -1511,9 +1465,8 @@ class ArdorCore:
         rel1 = _jaccard(want, got1)
 
         if rel1 < relevance_floor and not auto_pick:
-            enc2 = self.tokenizer.encode(composed)
-            ids = torch.tensor([enc2.ids], device=self.device)
-            generated = ids[0].tolist()
+            ids = torch.tensor([prompt_ids], device=self.device)
+            generated = list(prompt_ids)
             first_token = True
             nblock.reset()
 
