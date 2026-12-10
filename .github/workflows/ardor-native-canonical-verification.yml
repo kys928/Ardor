@@ -1,0 +1,151 @@
+name: Verify the canonical Ardor native runtime
+on:
+  push:
+    branches:
+      - verification/ardor-native-canonical-20261210
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Install CPU runtime dependencies
+        run: |
+          python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.11.0+cpu
+          python -m pip install --no-cache-dir tokenizers==0.22.2 boto3
+      - name: Verify the stored tokenizer and checkpoint without provisioning compute
+        env:
+          RUNPOD_S3_ACCESS_KEY_ID: ${{ secrets.RUNPOD_S3_ACCESS_KEY_ID }}
+          RUNPOD_S3_SECRET_ACCESS_KEY: ${{ secrets.RUNPOD_S3_SECRET_ACCESS_KEY }}
+          RUNPOD_NETWORK_VOLUME_ID: ${{ vars.RUNPOD_NETWORK_VOLUME_ID }}
+          RUNPOD_DATACENTER_ID: ${{ vars.RUNPOD_DATACENTER_ID }}
+          RUNPOD_S3_ENDPOINT: ${{ vars.RUNPOD_S3_ENDPOINT }}
+        run: |
+          export PYTHONPATH="$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/Cerebrum/Cortex:$GITHUB_WORKSPACE/scripts"
+          python - <<'PY'
+          from contextlib import closing
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import runpod_control as storage
+          from Erratum import canonical_contract_v14a2 as contract
+
+          root = Path(os.environ["RUNNER_TEMP"]) / "ardor-native-verification"
+          root.mkdir()
+          if shutil.disk_usage(root).free < contract.CANONICAL_CHECKPOINT_SIZE + 128 * 1024**2:
+              raise RuntimeError("Insufficient disk to verify the complete original checkpoint")
+          client = storage.s3_client()
+          for source, size, expected, target in (
+              (contract.TOKENIZER_PATH, contract.TOKENIZER_SIZE, contract.TOKENIZER_SHA256, "tokenizer_v9.json"),
+              (contract.CANONICAL_CHECKPOINT, contract.CANONICAL_CHECKPOINT_SIZE, contract.CANONICAL_CHECKPOINT_SHA256, "canonical.pt"),
+          ):
+              obj = client.get_object(Bucket=storage.bucket(), Key=source.relative_to("/workspace").as_posix())
+              if int(obj["ContentLength"]) != size:
+                  raise RuntimeError(f"Unexpected size for {target}")
+              observed = hashlib.sha256()
+              with closing(obj["Body"]) as body, (root / target).open("wb") as file:
+                  for chunk in body.iter_chunks(chunk_size=16 * 1024**2):
+                      observed.update(chunk)
+                      file.write(chunk)
+              if (root / target).stat().st_size != size or observed.hexdigest() != expected:
+                  raise RuntimeError(f"Canonical digest verification failed for {target}")
+              print(f"VERIFIED_BYTES {target} {size} {observed.hexdigest()}", flush=True)
+
+          checked_in = json.loads(Path("Cerebrum/ProjectTokenizer/ardor_tokenizer/tokenizer_v9.json").read_bytes())
+          mounted = json.loads((root / "tokenizer_v9.json").read_bytes())
+          compare = {
+              "same_vocab_mapping": checked_in["model"]["vocab"] == mounted["model"]["vocab"],
+              "same_merges": checked_in["model"]["merges"] == mounted["model"]["merges"],
+              "different_sections": sorted(k for k in checked_in.keys() | mounted.keys() if checked_in.get(k) != mounted.get(k)),
+          }
+          print("TOKENIZER_COMPARISON", json.dumps(compare), flush=True)
+          PY
+      - name: Compare native runtime logits with the explicitly configured reference
+        env:
+          OMP_NUM_THREADS: '4'
+          MKL_NUM_THREADS: '4'
+          ARDOR_LOG_LEVEL: ERROR
+          ARDOR_ENABLE_DMN: '0'
+          ARDOR_ENABLE_RETRIEVAL: '0'
+          ARDOR_BACKEND: native
+          ARDOR_DEVICE: cpu
+        run: |
+          export PYTHONPATH="$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/Cerebrum/Cortex:$GITHUB_WORKSPACE/scripts"
+          export ARDOR_HOME="$RUNNER_TEMP/ardor-native-verification"
+          export HF_HOME="$ARDOR_HOME/hf"
+          export ARDOR_MODEL_PATH="$ARDOR_HOME/canonical.pt"
+          export ARDOR_TOKENIZER_PATH="$ARDOR_HOME/tokenizer_v9.json"
+          python scripts/bootstrap_runtime.py
+          python - <<'PY'
+          import gc
+          import json
+          import os
+
+          import torch
+          from tokenizers import Tokenizer
+          from ardor_config import ArdorConfig
+          from broca_decoder import ArdorDecoder
+          from loaders.native_checkpoint import read_native_checkpoint
+          from prefrontal_cortex import ArdorCore
+          from Erratum import canonical_contract_v14a2 as contract
+
+          torch.set_num_threads(4)
+          torch.manual_seed(928)
+          path = os.environ["ARDOR_MODEL_PATH"]
+          tok_path = os.environ["ARDOR_TOKENIZER_PATH"]
+          tok = Tokenizer.from_file(tok_path)
+          for token, expected in contract.EXPECTED_SPECIAL_IDS.items():
+              assert tok.token_to_id(token) == expected, token
+
+          inputs = [
+              torch.tensor([tok.encode(prompt, add_special_tokens=False).ids])
+              for prompt in (
+                  "What does gradient clipping do?\n-",
+                  "Explain why a checkpoint contains optimizer state.\n-",
+                  "What is the difference between correlation and causation?\n-",
+              )
+          ]
+          raw = read_native_checkpoint(path, weights_only=True)
+          assert raw["meta"]["model_config"] == contract.MODEL_CONFIG
+          reference = ArdorDecoder(ArdorConfig.from_dict(contract.MODEL_CONFIG)).eval()
+          reference.load_state_dict(raw["model"], strict=True)
+          with torch.inference_mode():
+              expected_logits = [reference(x) for x in inputs]
+          del reference, raw
+          gc.collect()
+
+          core = ArdorCore(path, tok_path, "cpu", enable_retrieval=False, backend_family="native")
+          core.aet = None
+          schema = core.model_schema()
+          assert schema["strict_loaded"] and schema["heads"] == contract.MODEL_CONFIG["n_heads"]
+          assert core.model.cfg.to_dict() == contract.MODEL_CONFIG
+          with torch.inference_mode():
+              for x, expected in zip(inputs, expected_logits):
+                  torch.testing.assert_close(core.backend.forward_logits(x), expected, rtol=0, atol=0)
+          observed = []
+          forward = core.backend.forward_logits
+          def capture(input_ids, attention_mask=None):
+              observed.append(input_ids[0, -1].item())
+              return forward(input_ids, attention_mask=attention_mask)
+          core.backend.forward_logits = capture
+          output = core.generate_text(
+              "What does gradient clipping do?", max_new_tokens=8, min_new_tokens=3,
+              top_k=1, auto_pick=True, log_response=False, polish_output=False,
+          )
+          assert observed and observed[0] == tok.token_to_id("<|assistant|>")
+          print("CANONICAL_RUNTIME_VERIFIED", json.dumps({
+              "strict_head_count": schema["heads"],
+              "strict_layer_count": schema["layers"],
+              "bit_exact_all_logits": len(inputs),
+              "assistant_turn_open": True,
+              "native_generation_steps": len(observed),
+              "decoded_characters": len(output),
+          }), flush=True)
+          PY
