@@ -55,8 +55,6 @@ os.environ.setdefault("MKL_NUM_THREADS", "8")
 os.environ.setdefault("NUMEXPR_NUM_THREADS", "8")
 os.environ.setdefault("KMP_AFFINITY", "granularity=fine,compact,1,0")
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True,max_split_size_mb:256,garbage_collection_threshold:0.9")
-os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", "/workspace/.inductor_cache")
-os.environ.setdefault("TRITON_CACHE_DIR", "/workspace/.triton_cache")
 os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "1")
 os.environ.setdefault("TORCHINDUCTOR_CUDAGRAPHS", "0")
 
@@ -679,6 +677,9 @@ def main() -> None:
     if not torch.cuda.is_available():
         raise SystemExit("CUDA required.")
     device = torch.device("cuda")
+    if os.access("/workspace", os.W_OK):
+        os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", "/workspace/.inductor_cache")
+        os.environ.setdefault("TRITON_CACHE_DIR", "/workspace/.triton_cache")
 
     set_all_seeds(args.seed)
     args.run_dir.mkdir(parents=True, exist_ok=True)

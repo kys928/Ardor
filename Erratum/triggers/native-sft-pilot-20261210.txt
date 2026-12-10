@@ -1,1 +1,2 @@
 One attached, SHA-pinned native SFT pilot following CPU qualification.
+Retry qualification with portable training cache defaults.
