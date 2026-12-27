@@ -1,10 +1,12 @@
 # Ardor
 
-Ardor is a modular, neuro-inspired AI runtime organized as interacting cognitive subsystems rather than a single model checkpoint. The repository combines model backends, orchestration logic, memory/replay layers, and operator interfaces into one runtime that can be bootstrapped and launched deterministically.
+**Ardor combines neural-network research with a modular language-model runtime.** The project explores custom transformer training, model diagnostics and a neuro-inspired architecture, while its maintained startup path connects native Ardor checkpoints or Hugging Face causal LMs to explicit CLI/GUI inference backends.
+
+**For engineers evaluating the work:** read the [model and runtime engineering overview](docs/engineering-overview.md). It maps the real source code, training-research boundaries, backend choices and limitations without claiming an unverified production model.
 
 ## Overview
 
-Ardor treats inference as a system-level process:
+Ardor treats inference as a system-level process. The names below describe software responsibilities inspired by neurobiology; they do not imply that the design reproduces biological cognition:
 
 - **Cerebrum** provides core cognition and model orchestration.
 - **Aeternum** provides memory/state-related components.
@@ -63,6 +65,8 @@ Use environment variables to control runtime behavior. The most important are:
 
 ## Quickstart
 
+The default `native` backend requires matching local checkpoint and tokenizer assets. Cloning the repository alone does not provide trained model weights. Python support is declared as 3.10–3.11 in [`pyproject.toml`](pyproject.toml). The Hugging Face example may download model files.
+
 ```bash
 # from repo root
 ./scripts/start_ardor.sh
@@ -80,6 +84,15 @@ ARDOR_BACKEND=hf ARDOR_MODEL_ID=Qwen/Qwen2.5-1.5B-Instruct ARDOR_LAUNCH_TARGET=c
 # GUI launch
 ARDOR_LAUNCH_TARGET=gui ./scripts/start_ardor.sh
 ```
+
+## Evidence and scope
+
+- [Engineering overview](docs/engineering-overview.md) — a source-linked explanation of model development, bootstrapping, model selection and gaps.
+- [Experimental diagnostics](Erratum/) — research and repair work; not every experiment is merged or validated on `main`.
+- [Runtime and backend code](Cerebrum/Cortex/) — inspect the implementation directly.
+- [Related standalone Hephaestus repository](https://github.com/kys928/Hephaestus) — separately verified research-engineering workflows, not the same experiment or runtime release.
+
+**Current limitations:** `ARDOR_LAUNCH_TARGET=api` is reserved but unimplemented. Successful startup is not proof of good model behavior, and experimental training or draft PR results should not be presented as production checkpoints.
 
 ## Direction
 
