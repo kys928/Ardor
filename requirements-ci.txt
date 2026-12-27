@@ -1,5 +1,5 @@
 torch
-tokenizers
+tokenizers>=0.15,<1
 tqdm
 nltk
 numpy
