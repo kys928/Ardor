@@ -61,6 +61,18 @@ ARDOR_BACKEND=hf ARDOR_MODEL_ID=Qwen/Qwen2.5-1.5B-Instruct ARDOR_LAUNCH_TARGET=c
 
 This command may download substantial model files and needs compatible CPU/GPU memory and network access. It is not a recorded successful benchmark in this document. To prevent model downloads, investigate the supported offline/cache controls in [bootstrap](../scripts/bootstrap_runtime.py) before running. Documentation maintenance did **not** execute these launch commands.
 
+## Verify source contracts without running a model-training job
+
+The repository's [CI workflow](../.github/workflows/ci.yml) compiles key Python files, runs a [runtime smoke test](../scripts/ci_smoke.py) and executes the unit test suite. For a local Python 3.11 verification environment:
+
+```bash
+python -m pip install -r requirements-ci.txt
+python scripts/ci_smoke.py
+python -m pytest -q tests
+```
+
+Dependency installation may download substantial PyTorch packages. This is **software test coverage**, not a GPU training run, measured model-quality gain or proof of a fully integrated deployment. CI dependencies now follow the declared `tokenizers>=0.15,<1` compatibility range.
+
 ## What to inspect from training research
 
 For model-development work, the relevant questions are: What data and tokenizer were used? Which model/checkpoint and optimizer state were compared? Which probes exposed repetition, stopping or continuation failures? Did a change hold up against a frozen baseline?
